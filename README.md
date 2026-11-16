@@ -97,7 +97,7 @@ A MySQL cursor streams the `WHERE` rows into an in-memory Parquet file and uploa
 
 dmsx re-reads the object and checks the MD5 before deleting rows, 5000 at a time. A later archive for the same year is stored beside the earlier file.
 
-History lookup uses in-process DuckDB. S3 and Qiniu are read through httpfs. A local destination is read from the directory. A filter that contains `;`, a comment, or `read_` is rejected. Results use `LIMIT 100`.
+History lookup uses in-process DuckDB. S3 and Qiniu are read through httpfs. A local destination is read from the directory. A filter is parsed rather than scanned. It accepts a column compared with a constant (`=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`), `AND`, `OR`, `NOT`, parentheses, `IN (constants)`, `IS [NOT] NULL` and `LIKE 'constant'`. A function call, a subquery, a `SELECT`, a table function or a placeholder is rejected. Results use `LIMIT 100`.
 
 ### Online schema change
 

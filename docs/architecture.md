@@ -60,7 +60,7 @@ What the operator can do with a finished backup:
 - restore MySQL, MariaDB, PostgreSQL custom dumps and MongoDB archives into a target that is not saved. A PostgreSQL custom restore leaves ownership and grants to the restoring role, and skips extension and user-mapping entries.
 - leave a physical base backup as a tar download
 
-A plan can be hourly, daily, weekly, monthly or cron. Retention is a count, a time window, or GFS. A failed plan retries until its limit. Deleting a database deletes its plans, its backup records and its backup objects.
+A plan can be hourly, daily, weekly, monthly or cron. Retention is a count, a time window, or GFS. A failed plan retries until its limit. Deleting a database deletes its plans, its backup records, its backup objects, its archive jobs and its WAL segments.
 
 The size of a running backup is written back about every five seconds.
 
