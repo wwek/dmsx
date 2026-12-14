@@ -820,6 +820,11 @@ func mysqlCount(t *testing.T) string {
 
 var sessionCookie string
 
+// baseURL is where the helper calls send their requests. Tests share the
+// default; one that starts its own server on another port, because a second
+// run of the suite may already hold 18080, sets it before it signs in.
+var baseURL = "http://127.0.0.1:18080"
+
 func signIn(t *testing.T) {
 	t.Helper()
 	postJSON(t, "/api/setup", map[string]any{"password": "dmsx-e2e-pass"})
@@ -885,7 +890,7 @@ func postStatusBody(t *testing.T, path string, body any) responseBody {
 		}
 		reader = bytes.NewReader(payload)
 	}
-	request, err := http.NewRequest(http.MethodPost, "http://127.0.0.1:18080"+path, reader)
+	request, err := http.NewRequest(http.MethodPost, baseURL+path, reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -919,7 +924,7 @@ func sessionValue(response *http.Response) string {
 
 func get(t *testing.T, path string) []byte {
 	t.Helper()
-	request, err := http.NewRequest(http.MethodGet, "http://127.0.0.1:18080"+path, nil)
+	request, err := http.NewRequest(http.MethodGet, baseURL+path, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -1,0 +1,23 @@
+# The physical backup test needs a server that carries XtraBackup and an SSH
+# server, which the plain mysql image does not. It is a separate compose file
+# and project so the other e2e tests keep using docker-compose.yml alone.
+services:
+  mysql-physical:
+    build: ./mysql-physical
+    environment:
+      MYSQL_ROOT_PASSWORD: dmsx-e2e
+      MYSQL_DATABASE: shop
+      DMSX_E2E_SSH_PUBKEY: ${DMSX_E2E_SSH_PUBKEY:?set DMSX_E2E_SSH_PUBKEY}
+    ports:
+      - "127.0.0.1:13307:3306"
+      - "127.0.0.1:2222:22"
+    command:
+      - --log-bin=binlog
+      - --binlog-format=ROW
+      - --server-id=1
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-pdmsx-e2e"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 20s
