@@ -17,6 +17,10 @@ const probeSlots = 8
 func (a *App) Watch(ctx context.Context) {
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
+	// A stale-backup check does not need the probe cadence, and its own ticker
+	// keeps a slow database probe from delaying it.
+	staleTicker := time.NewTicker(30 * time.Second)
+	defer staleTicker.Stop()
 	inflight := map[string]bool{}
 	done := make(chan string, 64)
 	slots := make(chan struct{}, probeSlots)
@@ -26,6 +30,8 @@ func (a *App) Watch(ctx context.Context) {
 			return
 		case id := <-done:
 			delete(inflight, id)
+		case <-staleTicker.C:
+			a.checkBackupStaleness(ctx, time.Now().UTC())
 		case <-ticker.C:
 			var rows []Database
 			if err := a.repo.List(ctx, kindDatabase, &rows); err != nil {

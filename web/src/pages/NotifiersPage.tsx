@@ -65,7 +65,7 @@ function settingsFromForm(type: string, fd: FormData): Record<string, unknown> {
 }
 
 export function NotifiersPage({ databases, notifiers, refresh }: Props) {
-  const { t, when } = useI18n()
+  const { t, when, locale } = useI18n()
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [creating, setCreating] = useState(false)
   const [type, setType] = useState('TELEGRAM')
@@ -354,7 +354,13 @@ export function NotifiersPage({ databases, notifiers, refresh }: Props) {
                 value={id}
                 defaultChecked={selectedEvents.includes(id as NotifierEvent) || selectedEvents.includes(id)}
               />
-              <span>{t.notifiers.events[id]}</span>
+              <span>
+                {id === 'BACKUP_STALE'
+                  ? locale === 'zh'
+                    ? '备份已过期'
+                    : 'Backup stale'
+                  : t.notifiers.events[id as keyof typeof t.notifiers.events]}
+              </span>
             </label>
           ))}
         </fieldset>

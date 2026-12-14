@@ -74,6 +74,7 @@ export default function App() {
           storages={appData.storages}
           configs={appData.configs}
           runs={appData.runs}
+          stalePlans={appData.stalePlans}
           healthOf={healthOf}
           onSection={setSection}
         />

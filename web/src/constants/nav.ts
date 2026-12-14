@@ -24,6 +24,7 @@ export const STORAGE_TYPES = BACKUP_DESTINATIONS.map((item) => item.id)
 export const NOTIFIER_EVENTS = [
   'BACKUP_SUCCESS',
   'BACKUP_FAILED',
+  'BACKUP_STALE',
   'HEALTH_UNAVAILABLE',
   'HEALTH_AVAILABLE',
   'RESTORE_SUCCESS',
@@ -38,6 +39,7 @@ export type NotifierEvent = (typeof NOTIFIER_EVENTS)[number]
 
 export const DEFAULT_NOTIFIER_EVENTS: NotifierEvent[] = [
   'BACKUP_FAILED',
+  'BACKUP_STALE',
   'HEALTH_UNAVAILABLE',
   'HEALTH_AVAILABLE',
   'RESTORE_FAILED',

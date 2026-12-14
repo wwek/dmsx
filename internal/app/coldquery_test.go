@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -9,6 +10,7 @@ import (
 // The table of a cold query names a directory under the storage root. A name
 // that walks out of it must not reach the file system.
 func TestColdQueryRejectsTableNamesThatLeaveTheStorageRoot(t *testing.T) {
+	t.Setenv("DMSX_DATA", filepath.Join(t.TempDir(), "data"))
 	application, err := Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -39,6 +41,7 @@ func TestColdQueryRejectsTableNamesThatLeaveTheStorageRoot(t *testing.T) {
 
 // A plain table name passes the check and reaches the archive.
 func TestColdQueryAcceptsAPlainTableName(t *testing.T) {
+	t.Setenv("DMSX_DATA", filepath.Join(t.TempDir(), "data"))
 	application, err := Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)

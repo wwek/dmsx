@@ -109,6 +109,7 @@ func signIn(t *testing.T, handler http.Handler) *http.Cookie {
 func postJSON(t *testing.T, handler http.Handler, path, body string, cookie *http.Cookie) *httptest.ResponseRecorder {
 	t.Helper()
 	request := httptest.NewRequest(http.MethodPost, path, bytes.NewBufferString(body))
+	request.RemoteAddr = "127.0.0.1:12345"
 	if cookie != nil {
 		request.AddCookie(cookie)
 	}
