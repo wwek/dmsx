@@ -38,6 +38,19 @@ func TestFileBackupStreamsAndRepeats(t *testing.T) {
 	before := snapshotTree(t, source)
 
 	srv := startDMSX(t, data)
+	// The capability probe answers over HTTP, so a console can say whether this
+	// machine can take a snapshot before it offers one.
+	var tool struct {
+		Available bool   `json:"available"`
+		Version   string `json:"version"`
+		Minimum   string `json:"minimum"`
+	}
+	if err := json.Unmarshal(get(t, "/api/files/tool"), &tool); err != nil {
+		t.Fatal(err)
+	}
+	if !tool.Available || tool.Minimum != "0.17.0" || !strings.HasPrefix(tool.Version, "restic ") {
+		t.Fatalf("the probe reports %+v", tool)
+	}
 	storage := postJSON(t, "/api/storages", map[string]any{
 		"name": "local", "type": "LOCAL", "settings": map[string]string{"path": repo},
 	})
@@ -152,6 +165,56 @@ func TestFileBackupStreamsAndRepeats(t *testing.T) {
 	}
 	_ = srv
 	_ = before
+}
+
+// A machine without restic is a state the console has to show: the probe
+// answers that the capability is unavailable and names what is missing, and a
+// run that is started anyway fails with the same sentence instead of a raw
+// "executable not found".
+func TestFileToolReportsMissingRestic(t *testing.T) {
+	work := localDir(t, "file-tool")
+	data := localDir(t, "file-tool-data")
+	emptyPath := localDir(t, "file-tool-path")
+	srv := startDMSX(t, data, "DMSX_RESTIC=", "PATH="+emptyPath)
+	_ = srv
+
+	var tool struct {
+		Available bool   `json:"available"`
+		Reason    string `json:"reason"`
+		Minimum   string `json:"minimum"`
+	}
+	if err := json.Unmarshal(get(t, "/api/files/tool"), &tool); err != nil {
+		t.Fatal(err)
+	}
+	if tool.Available {
+		t.Fatalf("the probe found a restic on an empty PATH: %+v", tool)
+	}
+	if tool.Minimum != "0.17.0" {
+		t.Fatalf("the probe reported minimum %q", tool.Minimum)
+	}
+	for _, want := range []string{"restic", "0.17.0", "DMSX_RESTIC", "package.sh"} {
+		if !strings.Contains(tool.Reason, want) {
+			t.Fatalf("the reason %q does not mention %q", tool.Reason, want)
+		}
+	}
+	t.Logf("A3-capability: with no restic the probe answers available=false: %s", tool.Reason)
+
+	repo := filepath.Join(work, "repo")
+	storage := postJSON(t, "/api/storages", map[string]any{
+		"name": "local", "type": "LOCAL", "settings": map[string]string{"path": repo},
+	})
+	plan := postJSON(t, "/api/files/plans", map[string]any{
+		"name": "missing-tool", "storageId": storage["id"], "paths": []string{work},
+		"schedule": map[string]any{"type": "DAILY", "timeOfDay": "03:00"}, "retention": map[string]any{"kind": "COUNT", "count": 1},
+		"enabled": true,
+	})
+	raw := postStatusBody(t, "/api/files/plans/"+plan["id"].(string)+"/run", nil)
+	if raw.code < 400 {
+		t.Fatalf("a run without restic answered %d: %s", raw.code, truncate(raw.body))
+	}
+	if !strings.Contains(string(raw.body), "restic") {
+		t.Fatalf("the refusal does not name restic: %s", truncate(raw.body))
+	}
 }
 
 // A3-3 and A3-4: the repository checks out, a corrupted pack is caught, and a
@@ -371,6 +434,19 @@ func TestFileBackupInterruptIsReported(t *testing.T) {
 	fillRandom(t, filepath.Join(source, "random.img"), 512<<20)
 
 	srv := startDMSX(t, data)
+	// The capability probe answers over HTTP, so a console can say whether this
+	// machine can take a snapshot before it offers one.
+	var tool struct {
+		Available bool   `json:"available"`
+		Version   string `json:"version"`
+		Minimum   string `json:"minimum"`
+	}
+	if err := json.Unmarshal(get(t, "/api/files/tool"), &tool); err != nil {
+		t.Fatal(err)
+	}
+	if !tool.Available || tool.Minimum != "0.17.0" || !strings.HasPrefix(tool.Version, "restic ") {
+		t.Fatalf("the probe reports %+v", tool)
+	}
 	storage := postJSON(t, "/api/storages", map[string]any{
 		"name": "local", "type": "LOCAL", "settings": map[string]string{"path": repo},
 	})

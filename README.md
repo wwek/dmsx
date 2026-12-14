@@ -93,7 +93,7 @@ The image includes the usual database client tools. The page is published only o
 | Item | Scope |
 | --- | --- |
 | Databases | MySQL, MariaDB, PostgreSQL (logical and physical), MongoDB |
-| Files | restic 0.17 or newer; directories on the machine that runs dmsx |
+| Files | directories on the machine that runs dmsx; restic 0.17 or newer, which a packaged build carries |
 | Storage | S3, Qiniu, a local directory, SFTP, FTP, Azure Blob, Google Drive, SMB, rclone |
 | Jobs | Scheduled backup, multi-database selection, retention, per-database restore, single-table archive (stage/manifest/purge), archive restore, history lookup, online schema change |
 | Page | `127.0.0.1:8080` by default, override with `DMSX_ADDR` |
@@ -101,7 +101,7 @@ The image includes the usual database client tools. The page is published only o
 | Metadata repo | SQLite file in the data directory (connections, plans, runs). Backup bytes are not stored there |
 | Sign-in | One operator password. The hash lives in the data-directory database, and the session is a browser cookie. The password is not stored in a config file or an environment variable |
 
-A binary install needs `mysqldump`, `mariadb-dump`, `pg_dump`, `pg_basebackup`, `mongodump` and `restic` on the machine. `scripts/package.sh` downloads the official [gh-ost](https://github.com/github/gh-ost) release, checks its checksum, embeds it in `dist/dmsx`, and also writes `dist/gh-ost`. `pt-online-schema-change` is still installed separately. Point at a specific binary with variables such as `DMSX_MYSQLDUMP` and `DMSX_GH_OST`.
+A binary install needs `mysqldump`, `mariadb-dump`, `pg_dump`, `pg_basebackup` and `mongodump` on the machine. `scripts/package.sh` downloads the official [gh-ost](https://github.com/github/gh-ost) and [restic](https://github.com/restic/restic) releases, checks both against their `SHA256SUMS`, embeds both in `dist/dmsx`, and also writes `dist/gh-ost` and `dist/restic`. A release therefore needs nothing installed for online DDL or file snapshots; a build from source needs both on the machine, or `DMSX_GH_OST` and `DMSX_RESTIC` pointing at them. `pt-online-schema-change` is still installed separately. Point at other specific binaries with variables such as `DMSX_MYSQLDUMP`.
 
 ## Core technical notes
 
@@ -119,7 +119,7 @@ S3 and Qiniu keep a single 16 MiB part in flight, roll to the next object at 100
 
 A file plan owns one restic repository inside its storage destination, at `dmsx-files/<planID>`, so one plan's retention cannot forget another plan's snapshots. The repository password is generated when the plan is saved, or supplied to open a repository that already exists. It is sealed with `master.key` and handed to restic as `RESTIC_PASSWORD_FILE` pointing at a mode `0600` file under `DMSX_DATA/.staging`; it never reaches an argument, so the process list cannot show it, and the file is removed when the call ends.
 
-A backup is `restic backup --json --no-cache`. The cache is off for a backup because reading the source and writing the repository needs none, and the data directory then does not grow while one runs. Checks and restores use `<DMSX_DATA>/cache/restic`, which dmsx trims to 512 MiB by deleting the oldest files, because restic has no cache limit of its own. Every short-lived file — the restic password file, the MySQL and PostgreSQL client credential files, the gh-ost work directory, and an archive staged for a parallel restore — is created under `DMSX_DATA/.staging` and removed with the call that needed it.
+A backup is `restic backup --json --no-cache`. The cache is off for a backup because reading the source and writing the repository needs none, and the data directory then does not grow while one runs. Checks and restores use `<DMSX_DATA>/cache/restic`, which dmsx trims to 512 MiB by deleting the oldest files, because restic has no cache limit of its own. Every short-lived file — the restic password file, the MySQL and PostgreSQL client credential files, the gh-ost work directory, and an archive staged for a parallel restore — is created under `DMSX_DATA/.staging` and removed with the call that needed it. A release carries restic: the binary is embedded at package time, and the first run unpacks it under `DMSX_DATA/.staging/tools` as a file named after its checksum and runs that copy, so the machine needs nothing installed. restic is looked for at `DMSX_RESTIC`, then the embedded copy, then a `restic` beside the executable, then `PATH`. `GET /api/files/tool` answers whether this machine can take a file snapshot; when it cannot, `available` is `false` and `reason` names what is missing.
 
 A plan reads directories on the machine that runs dmsx. A directory on another host has to be mounted there first.
 

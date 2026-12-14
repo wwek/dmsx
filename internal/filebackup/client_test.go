@@ -40,7 +40,7 @@ func TestRepoForNamesTheEndpointAndKeepsCredentialsInTheEnvironment(t *testing.T
 }
 
 func TestRepoForLocalIsADirectoryUnderTheStorage(t *testing.T) {
-	dir := t.TempDir()
+	dir := localTemp(t)
 	settings, err := json.Marshal(map[string]string{"path": dir})
 	if err != nil {
 		t.Fatal(err)
@@ -64,7 +64,7 @@ func TestRepoForRefusesAStorageResticCannotUse(t *testing.T) {
 // test can check that the password reaches it through the environment.
 func fakeRestic(t *testing.T, script string) (bin string, recorded string) {
 	t.Helper()
-	dir := t.TempDir()
+	dir := localTemp(t)
 	recorded = filepath.Join(dir, "argv.txt")
 	bin = filepath.Join(dir, "restic")
 	body := "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"" + recorded + "\"\n" +
@@ -78,9 +78,9 @@ func fakeRestic(t *testing.T, script string) (bin string, recorded string) {
 
 // The password goes through RESTIC_PASSWORD_FILE, never through an argument.
 func TestClientPassesThePasswordThroughAFile(t *testing.T) {
-	scratch.Use(t.TempDir())
+	scratch.Use(localTemp(t))
 	bin, recorded := fakeRestic(t, `echo '{"message_type":"summary","snapshot_id":"abc","total_files_processed":1}'`)
-	client := Client{Bin: bin, Repository: "/repo", Password: "hunter2", CacheDir: t.TempDir(), NoCache: true}
+	client := Client{Bin: bin, Repository: "/repo", Password: "hunter2", CacheDir: localTemp(t), NoCache: true}
 	if _, err := client.Backup(context.Background(), BackupOptions{Paths: []string{"/data"}}); err != nil {
 		t.Fatal(err)
 	}
@@ -104,12 +104,12 @@ func TestClientPassesThePasswordThroughAFile(t *testing.T) {
 }
 
 func TestBackupReadsTheSummaryAndTheProgress(t *testing.T) {
-	scratch.Use(t.TempDir())
+	scratch.Use(localTemp(t))
 	bin, _ := fakeRestic(t, `cat <<'EOF'
 {"message_type":"status","percent_done":0.5,"total_files":4,"files_done":2,"total_bytes":100,"bytes_done":50,"current_files":["/data/big"]}
 {"message_type":"summary","files_new":3,"files_changed":1,"data_added":4096,"total_files_processed":4,"total_bytes_processed":100,"total_duration":2.5,"snapshot_id":"deadbeef"}
 EOF`)
-	client := Client{Bin: bin, Repository: "/repo", Password: "p", CacheDir: t.TempDir()}
+	client := Client{Bin: bin, Repository: "/repo", Password: "p", CacheDir: localTemp(t)}
 	var seen []Progress
 	result, err := client.Backup(context.Background(), BackupOptions{
 		Paths:      []string{"/data"},
@@ -132,14 +132,14 @@ EOF`)
 // Exit code 3 is a snapshot with unreadable files. It is not a failed run, and
 // it is not a complete one either.
 func TestBackupWithUnreadableFilesIsPartial(t *testing.T) {
-	scratch.Use(t.TempDir())
+	scratch.Use(localTemp(t))
 	bin, _ := fakeRestic(t, `cat <<'EOF'
 {"message_type":"error","error":{"message":"permission denied"},"during":"archival","item":"/data/locked"}
 {"message_type":"summary","snapshot_id":"abc","total_files_processed":1}
 {"message_type":"exit_error","code":3,"message":"Warning: at least one source file could not be read"}
 EOF
 exit 3`)
-	client := Client{Bin: bin, Repository: "/repo", Password: "p", CacheDir: t.TempDir()}
+	client := Client{Bin: bin, Repository: "/repo", Password: "p", CacheDir: localTemp(t)}
 	result, err := client.Backup(context.Background(), BackupOptions{Paths: []string{"/data"}})
 	if err != nil {
 		t.Fatalf("exit code 3 was treated as a failed run: %v", err)
@@ -154,12 +154,12 @@ exit 3`)
 
 // A run that dies before the summary must not look like a backup.
 func TestBackupWithoutASnapshotFails(t *testing.T) {
-	scratch.Use(t.TempDir())
+	scratch.Use(localTemp(t))
 	bin, _ := fakeRestic(t, `cat <<'EOF'
 {"message_type":"exit_error","code":1,"message":"Fatal: unable to open repository"}
 EOF
 exit 1`)
-	client := Client{Bin: bin, Repository: "/repo", Password: "p", CacheDir: t.TempDir()}
+	client := Client{Bin: bin, Repository: "/repo", Password: "p", CacheDir: localTemp(t)}
 	result, err := client.Backup(context.Background(), BackupOptions{Paths: []string{"/data"}})
 	if err == nil {
 		t.Fatalf("a fatal run was accepted: %+v", result)

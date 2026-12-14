@@ -93,7 +93,7 @@ docker run -d --name dmsx \
 | 项目 | 范围 |
 | --- | --- |
 | 数据库 | MySQL、MariaDB、PostgreSQL（逻辑备份与物理备份）、MongoDB |
-| 文件 | restic 0.17 或更新；备份的是运行 dmsx 这台机器上的目录 |
+| 文件 | 备份的是运行 dmsx 这台机器上的目录；需要 restic 0.17 或更新，打包发行版自带 |
 | 存储 | S3、七牛、本地目录、SFTP、FTP、Azure Blob、Google Drive、SMB、rclone |
 | 可以做的事 | 定时备份、多库勾选、保留清理、按库恢复、单表归档（暂存/清单/清除）、归档回灌、历史查询、大表 DDL |
 | 页面地址 | 默认 `127.0.0.1:8080`，用 `DMSX_ADDR` 修改 |
@@ -101,7 +101,7 @@ docker run -d --name dmsx \
 | 元数据仓库（repo） | 数据目录里的 SQLite（连接、计划、运行记录）。备份内容不进元数据仓库（repo） |
 | 登录 | 单人口令。哈希存在数据目录的库里，会话放在浏览器 cookie。口令不写进配置文件，也不用环境变量 |
 
-二进制运行时，本机需要有 `mysqldump`、`mariadb-dump`、`pg_dump`、`pg_basebackup`、`mongodump` 和 `restic`。`scripts/package.sh` 打包时会下载 [gh-ost](https://github.com/github/gh-ost) 的官方发布包，校验后编进 `dist/dmsx`，并在 `dist/gh-ost` 再放一份。`pt-online-schema-change` 仍要单独安装。可以用 `DMSX_MYSQLDUMP`、`DMSX_GH_OST` 这类变量指定路径。
+二进制运行时，本机需要有 `mysqldump`、`mariadb-dump`、`pg_dump`、`pg_basebackup`、`mongodump`。`scripts/package.sh` 打包时会下载 [gh-ost](https://github.com/github/gh-ost) 与 [restic](https://github.com/restic/restic) 的官方发布包，各自按发布页的 `SHA256SUMS` 校验后一起编进 `dist/dmsx`，并在 `dist/gh-ost`、`dist/restic` 再各放一份。所以发行版不需要另装 gh-ost 和 restic；从源码构建才需要本机有这两个，或用 `DMSX_GH_OST`、`DMSX_RESTIC` 指过去。`pt-online-schema-change` 仍要单独安装。其余工具可以用 `DMSX_MYSQLDUMP` 这类变量指定路径。
 
 ## 核心技术清单
 
@@ -119,7 +119,7 @@ S3 和七牛同一时刻只传一块 16 MiB，满 1000 块就换下一个对象�
 
 一个文件计划在它的存储里独占一个 restic 仓库，位置是 `dmsx-files/<计划ID>`，所以一个计划的保留策略删不到别人的快照。仓库口令在保存计划时生成（也可以填一个已有仓库的口令），用 `master.key` 加密存放，运行时以 `RESTIC_PASSWORD_FILE` 交给 restic，指向 `DMSX_DATA/.staging` 下权限 `0600` 的文件；口令不进命令行参数，`ps` 看不到，调用结束就删掉。
 
-备份命令是 `restic backup --json --no-cache`：备份不需要缓存，关掉以后数据目录在一次备份期间不会长大。校验和恢复用 `<DMSX_DATA>/cache/restic`，dmsx 会把超过 512 MiB 的部分按最旧优先删掉，因为 restic 自己没有缓存上限。所有短命文件——restic 的口令文件、MySQL 与 PostgreSQL 客户端凭据文件、gh-ost 工作目录、并行恢复要暂存的归档——都落在 `DMSX_DATA/.staging` 下，用完即删，不写系统临时目录。
+备份命令是 `restic backup --json --no-cache`：备份不需要缓存，关掉以后数据目录在一次备份期间不会长大。校验和恢复用 `<DMSX_DATA>/cache/restic`，dmsx 会把超过 512 MiB 的部分按最旧优先删掉，因为 restic 自己没有缓存上限。所有短命文件——restic 的口令文件、MySQL 与 PostgreSQL 客户端凭据文件、gh-ost 工作目录、并行恢复要暂存的归档——都落在 `DMSX_DATA/.staging` 下，用完即删，不写系统临时目录。 restic 由发行版自带：打包时嵌进二进制，运行时第一次用到就解到 `DMSX_DATA/.staging/tools` 下按内容哈希命名的文件并直接用那一份，所以机器上不用装。找 restic 的顺序是 `DMSX_RESTIC`、内嵌的那份、可执行文件旁边的 `restic`、`PATH` 上的 `restic`。`GET /api/files/tool` 回答这台机器现在能不能做文件快照；不能时 `available` 为 `false`，`reason` 写明缺什么。
 
 计划读的是运行 dmsx 这台机器上的目录；别的机器上的目录要先挂载过来。
 

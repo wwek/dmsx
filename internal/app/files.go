@@ -92,15 +92,13 @@ func (a *App) recoverFileRuns(now time.Time) {
 	}
 }
 
-// FileTool reports the restic binary and version this install would use.
-func (a *App) FileTool(ctx context.Context) (map[string]string, error) {
+// FileTool reports whether this install can take a file snapshot, and what it
+// lacks when it cannot. A missing restic is a state the operator has to see, so
+// this answers instead of failing.
+func (a *App) FileTool(ctx context.Context) filebackup.Tool {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	path, version, err := filebackup.Probe(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return map[string]string{"path": path, "version": version, "minimum": filebackup.MinVersion}, nil
+	return filebackup.Inspect(ctx)
 }
 
 var readDataPattern = regexp.MustCompile(`^\d{1,3}%$`)
@@ -349,6 +347,11 @@ func (a *App) StartFileBackup(ctx context.Context, planID string) (FileSnapshot,
 		if snapshot.PlanID == planID && snapshot.Status == "running" {
 			return FileSnapshot{}, fmt.Errorf("this plan is already running")
 		}
+	}
+	// A run that cannot work is refused here, with the reason the probe gives,
+	// instead of being recorded and failing a second later.
+	if tool := filebackup.Inspect(ctx); !tool.Available {
+		return FileSnapshot{}, fmt.Errorf("file snapshots are unavailable on this machine: %s", tool.Reason)
 	}
 	client, repo, err := a.fileClient(ctx, plan)
 	if err != nil {

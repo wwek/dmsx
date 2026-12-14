@@ -112,14 +112,13 @@ func startDMSX(t *testing.T, data string, env ...string) *server {
 		t.Fatal(err)
 	}
 	cmd := exec.Command(bin)
-	cmd.Env = append(os.Environ(),
+	cmd.Env = mergedEnv(append([]string{
 		"DMSX_ADDR=127.0.0.1:18080",
-		"DMSX_DATA="+data,
+		"DMSX_DATA=" + data,
 		// A helper that falls back to the system temp directory would write
 		// here instead, and the test would see it.
-		"TMPDIR="+tmp,
-	)
-	cmd.Env = append(cmd.Env, env...)
+		"TMPDIR=" + tmp,
+	}, env...))
 	var log bytes.Buffer
 	cmd.Stdout = &log
 	cmd.Stderr = &log
@@ -138,6 +137,29 @@ func startDMSX(t *testing.T, data string, env ...string) *server {
 	sessionCookie = ""
 	signIn(t)
 	return s
+}
+
+// mergedEnv is the process environment with the named entries replaced. A
+// duplicated name would otherwise leave it to the C library which copy a
+// looked-up variable returns.
+func mergedEnv(entries []string) []string {
+	index := make(map[string]int, len(entries))
+	merged := make([]string, 0, len(os.Environ())+len(entries))
+	for _, entry := range os.Environ() {
+		name, _, _ := strings.Cut(entry, "=")
+		index[name] = len(merged)
+		merged = append(merged, entry)
+	}
+	for _, entry := range entries {
+		name, _, _ := strings.Cut(entry, "=")
+		if at, ok := index[name]; ok {
+			merged[at] = entry
+			continue
+		}
+		index[name] = len(merged)
+		merged = append(merged, entry)
+	}
+	return merged
 }
 
 // resticBinary finds the restic the server will use, so a test can skip when

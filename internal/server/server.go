@@ -388,9 +388,10 @@ func registerAPI(r gin.IRoutes, application *app.App) {
 	})
 
 	// File backups: restic snapshots of directories on this machine.
+	// The answer is a state, not an error: a machine without restic still
+	// reads why file snapshots are unavailable here.
 	r.GET("/api/files/tool", func(c *gin.Context) {
-		info, err := application.FileTool(c.Request.Context())
-		respond(c, info, err)
+		c.JSON(http.StatusOK, application.FileTool(c.Request.Context()))
 	})
 	r.GET("/api/files/plans", func(c *gin.Context) {
 		rows, err := application.ListFilePlans(c.Request.Context())

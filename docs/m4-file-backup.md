@@ -13,10 +13,22 @@ facts it rests on are in `docs/reference-external-tools.md` (3.2.1 for
 | Path | What it does |
 | --- | --- |
 | `internal/scratch` | The one place a short-lived file is created. The root is `<DMSX_DATA>/.staging`, set once in `app.Open`. A helper that asks before the root is set fails rather than falling back to the system temp directory. |
-| `internal/filebackup` | A thin client over the restic binary: version probe, environment (repository, password file, cache, backend credentials), `backup --json` parsing, snapshots, `check`, `forget`, `restore`, `diff`, and the mapping from a dmsx storage target to a restic repository. |
+| `internal/filebackup` | A thin client over the restic binary: version probe, environment (repository, password file, cache, backend credentials), `backup --json` parsing, snapshots, `check`, `forget`, `restore`, `diff`, the mapping from a dmsx storage target to a restic repository, and the embedded copy of restic a release carries. |
 | `internal/app/files.go` | Plans, snapshot/check/restore/forget records, the run path, retention translation, the schedule pass, and recovery of runs a stopped process left behind. |
 | `internal/server` | `/api/files/*`: tool, plans CRUD, run, check, forget, snapshots, cancel, restore, and the record lists. |
 | `internal/engine` | `restorePostgres` streams; `space_unix.go` / `space_other.go` give the free-space check that the parallel path needs. |
+
+The binary is not something the operator has to install. `scripts/package.sh`
+downloads the official restic release for the target platform, checks it
+against that release's `SHA256SUMS`, and embeds it with the `resticembed` build
+tag; the first run unpacks it under `<DMSX_DATA>/.staging/tools` as a file named
+after its checksum and runs that copy. restic is looked for at `DMSX_RESTIC`,
+then the embedded copy, then a `restic` beside the executable, then `PATH`, so a
+build from source still works with a system restic. `GET /api/files/tool` is the
+capability probe: `available` with `path`, `version` and `minimum`, or
+`available: false` with a `reason` that names what is missing — this build
+carries no restic, `DMSX_RESTIC` is unset, no restic is on `PATH`. A plan that is
+started anyway fails with that same sentence.
 
 Two behaviors are worth stating because they are easy to get wrong:
 
@@ -44,6 +56,12 @@ DMSX_E2E_FILE_BACKUP_GB=50 go test -tags e2e -run TestFileBackupStreamsAndRepeat
 go test -tags e2e -count=1 ./e2e
 ```
 
+The packaged-binary check is a shell run, because it is the only path that
+exercises the embedded copy: build with `scripts/package.sh`, then start
+`dist/dmsx` with `env -i PATH=<empty dir> TMPDIR=<the data dir>/tmp`, set the
+operator password, read `/api/files/tool`, and run one file plan. With no
+restic installed and no `PATH` to find one, the run still succeeds.
+
 | Criterion | Test | Measured |
 | --- | --- | --- |
 | A3-1 a first snapshot of 50 GiB leaves no complete copy | `TestFileBackupStreamsAndRepeats` with `DMSX_E2E_FILE_BACKUP_GB=50` | `A3-1: 15 samples, data dir grew 52.3 KiB, largest file 120.7 KiB, temp dir 0 B, source 50.0 GiB` |
@@ -54,6 +72,7 @@ go test -tags e2e -count=1 ./e2e
 | A3-5 COUNT=3 over four runs leaves the newest three, and `prune` shrinks the repository | `TestFileBackupRetentionKeepsTheNewest` | `A3-5: 4 runs left 3 snapshots, prune took 16.0 MiB → 12.0 MiB`; the test also counts the snapshots through the restic CLI itself, outside dmsx |
 | A3-6 the password is in no argument, no file outside the data directory, no response | `TestFileBackupStreamsAndRepeats` | `A3-6: 14 sampled restic command lines carried no password, the password file sat only under …/.staging, and no response body held it` |
 | A3-7 a logical PG restore stays streamed; a parallel one stages under `.staging` and removes it | `TestPostgresLogicalRestoreStreams` | `A3-7: the dump is 95.9 MiB`; `the streamed restore held the data directory to +526 B and kept no copy (report "pg_tables=1")`; `the parallel restore staged 95.9 MiB under …/pg-stream-data/.staging/pgrestore-… and removed it` |
+| restic needs no installation | `TestFileToolReportsMissingRestic`, and a `dist/dmsx` built by `scripts/package.sh` started with an empty `PATH` | with no restic anywhere the probe answers `available: false` and a run is refused with the same sentence; the packaged binary answers `available: true`, `path: <DMSX_DATA>/.staging/tools/restic-9263cc41641f056b`, `version: restic 0.20.0 …`, and a snapshot of a 2 MiB directory succeeded (`filesNew: 2`, `dataAdded: 2004961`) |
 | A3-8 an interrupted snapshot is a failure with a code and leaves no snapshot | `TestFileBackupInterruptIsReported` | `A3-8: interrupted restic exited 130, the run is failed, the repository still holds 1 snapshots` |
 
 The 50 GiB source is a sparse file, which the plan allows: the criterion is
@@ -88,5 +107,7 @@ fits, and each control command already had a file fallback (`control.go`).
 - Storage targets for a file plan are the local directory and the S3-compatible
   backends. FTP, Azure Blob, Swift, SFTP, SMB, Google Drive and rclone are
   refused with a message rather than mapped to something else.
+- The restic a release carries is the one for the platform it was packaged on;
+  a binary copied to another platform falls back to `DMSX_RESTIC` or `PATH`.
 - A streamed PostgreSQL restore opens the stored object twice (once for `-l`,
   once for the load), so a remote store is read twice per restore.
