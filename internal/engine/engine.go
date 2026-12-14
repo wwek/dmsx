@@ -31,7 +31,23 @@ type Source struct {
 	IncrementalManifest string // local path to parent backup_manifest for PG 17+
 	SystemID            uint64
 	Parallel            int
+	// Snapshot is a read view a caller opened for several databases. Dump
+	// reads through it and leaves it open; nil means Dump opens its own.
+	Snapshot *MySQLSnapshot
+	// DumpMode picks the MySQL writer. The empty string and "native" are the
+	// writer in this package; "client" runs mysqldump or mariadb-dump.
+	DumpMode string
+	// Verify makes a restore check the rows and the digest the dump recorded
+	// for each table against the table it restored.
+	Verify bool
 }
+
+// The two MySQL writers. The client writer stays for one release: it runs the
+// dump tools dmsx used before it wrote a dump of its own.
+const (
+	DumpNative = "native"
+	DumpClient = "client"
+)
 
 type Format struct {
 	Name               string
@@ -53,9 +69,9 @@ const (
 func Dump(ctx context.Context, src Source, output io.Writer) (Format, error) {
 	switch src.Engine {
 	case MySQL:
-		return dumpMySQL(ctx, src, output, false)
+		return dumpMySQLByMode(ctx, src, output, false)
 	case MariaDB:
-		return dumpMySQL(ctx, src, output, true)
+		return dumpMySQLByMode(ctx, src, output, true)
 	case PostgreSQL:
 		if src.Physical {
 			return dumpPostgresPhysical(ctx, src, output)
@@ -68,19 +84,52 @@ func Dump(ctx context.Context, src Source, output io.Writer) (Format, error) {
 	}
 }
 
-func Restore(ctx context.Context, src Source, format Format, input io.Reader) error {
+// RestoreReport is what a restore can prove about the database it wrote. A
+// restore through a client tool reports nothing and the caller falls back to
+// its own probe.
+type RestoreReport struct {
+	Tables int    `json:"tables"`
+	Rows   int64  `json:"rows"`
+	Digest string `json:"digest,omitempty"` // ok | mismatch | unchecked
+	Detail string `json:"detail,omitempty"`
+}
+
+func (r RestoreReport) Empty() bool { return r.Tables == 0 && r.Rows == 0 && r.Digest == "" }
+
+func Restore(ctx context.Context, src Source, format Format, input io.Reader) (RestoreReport, error) {
 	switch format.Name {
+	case "mysql-native", "mariadb-native":
+		return restoreMySQLNative(ctx, src, input)
 	case "mysql-sql":
-		return restoreMySQL(ctx, src, input, false)
+		return RestoreReport{}, restoreMySQL(ctx, src, input, false)
 	case "mariadb-sql":
-		return restoreMySQL(ctx, src, input, true)
+		return RestoreReport{}, restoreMySQL(ctx, src, input, true)
 	case "pg-custom":
-		return restorePostgres(ctx, src, input)
+		return RestoreReport{}, restorePostgres(ctx, src, input)
 	case "mongo-archive":
-		return restoreMongo(ctx, src, input)
+		return RestoreReport{}, restoreMongo(ctx, src, input)
 	default:
-		return fmt.Errorf("format %q is restored by downloading the stream, not by piping it back", format.Name)
+		return RestoreReport{}, fmt.Errorf("format %q is restored by downloading the stream, not by piping it back", format.Name)
 	}
+}
+
+// CompressedInPipeline reports whether a codec's bytes are zstd compressed by
+// the backup pipeline rather than by the tool that wrote them.
+func CompressedInPipeline(codec string) bool {
+	switch codec {
+	case "mysql-sql", "mariadb-sql", "mysql-native", "mariadb-native":
+		return true
+	}
+	return false
+}
+
+// dumpMySQLByMode picks the writer. dmsx writes its own dump unless the plan
+// asks for the client tools.
+func dumpMySQLByMode(ctx context.Context, src Source, output io.Writer, maria bool) (Format, error) {
+	if src.DumpMode == DumpClient {
+		return dumpMySQL(ctx, src, output, maria)
+	}
+	return dumpMySQLNative(ctx, src, output, maria)
 }
 
 func run(ctx context.Context, bin string, args []string, env []string, stdin io.Reader, stdout io.Writer) error {

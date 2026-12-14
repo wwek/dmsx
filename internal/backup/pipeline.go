@@ -117,10 +117,17 @@ func run(ctx context.Context, dump dumpFunc, compress, encrypt bool, master stri
 }
 
 func declaredFormat(src engine.Source) engine.Format {
+	native := src.DumpMode != engine.DumpClient
 	switch src.Engine {
 	case engine.MySQL:
+		if native {
+			return engine.Format{Name: "mysql-native", Extension: ".sql.zst", CompressInPipeline: true}
+		}
 		return engine.Format{Name: "mysql-sql", Extension: ".sql.zst", CompressInPipeline: true}
 	case engine.MariaDB:
+		if native {
+			return engine.Format{Name: "mariadb-native", Extension: ".sql.zst", CompressInPipeline: true}
+		}
 		return engine.Format{Name: "mariadb-sql", Extension: ".sql.zst", CompressInPipeline: true}
 	case engine.MongoDB:
 		return engine.Format{Name: "mongo-archive", Extension: ".archive.gz"}

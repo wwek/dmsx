@@ -85,6 +85,12 @@ func restoreMySQL(ctx context.Context, src Source, input io.Reader, maria bool) 
 	if maria {
 		bin = "mariadb"
 	}
+	// A dump of one database carries no CREATE DATABASE, so a restore into a
+	// name that does not exist yet fails at the client. Creating it here keeps
+	// the client mode behaving like the writer in this package.
+	if err := ensureMySQLDatabase(ctx, src); err != nil {
+		return err
+	}
 	cnf, err := writeMyCNF(src, maria)
 	if err != nil {
 		return err
@@ -93,6 +99,21 @@ func restoreMySQL(ctx context.Context, src Source, input io.Reader, maria bool) 
 	args := append([]string{cnf.arg()}, myClientArgs(ctx, bin, maria)...)
 	args = append(args, src.Database)
 	return run(ctx, bin, args, nil, input, io.Discard)
+}
+
+// ensureMySQLDatabase creates the database a restore writes into.
+func ensureMySQLDatabase(ctx context.Context, src Source) error {
+	if src.Database == "" {
+		return fmt.Errorf("a restore needs a target database")
+	}
+	probe := src
+	probe.Database = ""
+	session, err := openMySQLSession(ctx, probe)
+	if err != nil {
+		return err
+	}
+	defer session.Close()
+	return ensureDatabase(ctx, session, src.Database)
 }
 
 type mycnf struct{ dir string }
