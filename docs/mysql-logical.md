@@ -148,13 +148,16 @@ DELIMITER ;
 
 ## 6. 权限
 
-| 动作 | 需要 |
-| --- | --- |
-| 导出（含一致快照） | `SELECT`、`SHOW VIEW`、`TRIGGER`、`EVENT`、`LOCK TABLES`、`RELOAD`、`REPLICATION CLIENT` |
-| 没有 `RELOAD` 时 | 导出仍进行，快照不再是「一个瞬间」，manifest 写明 |
-| 恢复 | 目标库的 `CREATE`、`DROP`、`INSERT`、`CREATE ROUTINE`、`TRIGGER`、`EVENT` |
+| 动作 | 需要 | 作用域 |
+| --- | --- | --- |
+| 导出（读数据与对象） | `SELECT`、`SHOW VIEW`、`TRIGGER`、`EVENT`、`LOCK TABLES` | 库级（`ON db.*`） |
+| 导出（一个瞬间 + 位点） | `RELOAD`、`REPLICATION CLIENT` | **全局**（`ON *.*`） |
+| 没有 `RELOAD` 时 | 导出仍进行，快照不再是「一个瞬间」，manifest 写明 | — |
+| 恢复 | `CREATE`、`DROP`、`INSERT`、`CREATE ROUTINE`、`TRIGGER`、`EVENT` | 目标库 |
 
-dmsx 的「创建只读备份账号」（`CreateBackupUser`）已经把上表前七项授予新账号。
+`RELOAD` 与 `REPLICATION CLIENT` 是全局权限，不能和库级权限写在同一条 `GRANT` 里
+（服务端报 1221 `Incorrect usage of DB GRANT and GLOBAL PRIVILEGES`），所以
+`CreateBackupUser` 发两条：库级一条、`ON *.*` 一条。前者读数据与对象，后者拿锁和位点。
 
 ## 7. 参考与许可证
 
