@@ -643,180 +643,6 @@ func restoreSource(run BackupRun, wanted string) (string, error) {
 	return "", fmt.Errorf("database %s is not in this run", wanted)
 }
 
-func (a *App) StartArchive(ctx context.Context, in ArchiveJob) (ArchiveJob, error) {
-	if _, err := a.database(ctx, in.DatabaseID); err != nil {
-		return ArchiveJob{}, err
-	}
-	if _, row, err := a.store(ctx, in.StorageID); err != nil {
-		return ArchiveJob{}, err
-	} else if err := rejectUnreadStorage(row); err != nil {
-		return ArchiveJob{}, err
-	}
-	db, _ := a.database(ctx, in.DatabaseID)
-	if db.Engine != engine.MySQL && db.Engine != engine.MariaDB {
-		return ArchiveJob{}, fmt.Errorf("table archive reads a MySQL or MariaDB cursor")
-	}
-	if err := sqlident.ValidatePredicate(in.Where); err != nil {
-		return ArchiveJob{}, err
-	}
-	if _, err := archive.ObjectKey(db.Database, in.Table, in.Year, ""); err != nil {
-		return ArchiveJob{}, err
-	}
-	if in.BatchSize <= 0 {
-		in.BatchSize = 5000
-	}
-	if in.PauseMS <= 0 {
-		in.PauseMS = 200
-	}
-	in.ID = uuid.NewString()
-	// The job starts queued: it reads and deletes rows of one database, so the
-	// lane decides when it may begin.
-	queued := time.Now().UTC()
-	in.Status = "queued"
-	in.QueuedAt = &queued
-	if err := a.repo.Put(ctx, kindArchive, in.ID, in); err != nil {
-		return ArchiveJob{}, err
-	}
-	detail := fmt.Sprintf("%s.%s WHERE %s", db.Name, in.Table, in.Where)
-	if in.DeleteAfter {
-		detail += " (delete after archive)"
-	}
-	a.Audit(ctx, "archive.start", detail)
-	jobCtx, cancel := context.WithCancel(a.root)
-	a.track(in.ID, cancel)
-	go a.executeArchive(jobCtx, in)
-	return in, nil
-}
-
-func (a *App) executeArchive(ctx context.Context, job ArchiveJob) {
-	defer a.untrack(job.ID)
-	err := a.archiveInLane(ctx, &job)
-	now := time.Now().UTC()
-	job.FinishedAt = &now
-	if err != nil {
-		job.Status = "failed"
-		if ctx.Err() != nil {
-			job.Error = "cancelled"
-		} else {
-			job.Error = err.Error()
-		}
-	} else {
-		job.Status = "success"
-	}
-	_ = a.repo.Put(context.WithoutCancel(ctx), kindArchive, job.ID, job)
-	if job.PlanID != "" {
-		if plan, planErr := a.GetArchivePlan(context.WithoutCancel(ctx), job.PlanID); planErr == nil {
-			plan.LastRunAt = &now
-			_ = a.repo.Put(context.WithoutCancel(ctx), kindArchivePlan, plan.ID, plan)
-		}
-	}
-	a.notifyArchive(job)
-}
-
-// archiveInLane takes the database's lane before the job reads a single row, so
-// an archive never deletes rows of a database a backup or a structure change
-// holds. An archive cannot be preempted: it deletes as it goes, and stopping it
-// halfway would leave a half-archived table.
-func (a *App) archiveInLane(ctx context.Context, job *ArchiveJob) error {
-	db, err := a.database(ctx, job.DatabaseID)
-	if err != nil {
-		return err
-	}
-	lease, err := a.locks.acquire(ctx, []string{lockKey(db.ID, db.Database)}, lockTask{
-		ID: job.ID, Kind: taskArchive, Table: job.Table,
-	}, false, nil)
-	if err != nil {
-		return err
-	}
-	defer lease.Release()
-	job.Status = "running"
-	job.StartedAt = time.Now().UTC()
-	job.WaitedFor = lease.blockedBy
-	_ = a.repo.Put(context.WithoutCancel(ctx), kindArchive, job.ID, *job)
-	return a.archiveOnce(ctx, job)
-}
-
-func (a *App) notifyArchive(job ArchiveJob) {
-	name := a.databaseName(context.Background(), job.DatabaseID)
-	text := fmt.Sprintf("表 %s\n条件 %s\n归档 %d 行，删除 %d 行", job.Table, job.Where, job.RowsArchived, job.RowsDeleted)
-	if job.ObjectKey != "" {
-		text += "\n对象 " + job.ObjectKey
-	}
-	if job.Status == "success" {
-		a.notify(job.DatabaseID, notify.Message{Event: notify.EventArchiveSuccess, Heading: "归档成功：" + name, Text: text})
-		return
-	}
-	text += "\n错误：" + clipText(job.Error, 1500)
-	a.notify(job.DatabaseID, notify.Message{Event: notify.EventArchiveFailed, Heading: "归档失败：" + name, Text: text})
-}
-
-func (a *App) archiveOnce(ctx context.Context, job *ArchiveJob) error {
-	db, err := a.database(ctx, job.DatabaseID)
-	if err != nil {
-		return err
-	}
-	store, _, err := a.store(ctx, job.StorageID)
-	if err != nil {
-		return err
-	}
-	host, port := db.Host, db.Port
-	if db.SSH != nil && db.SSH.Host != "" {
-		tunnelCtx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		addr, err := dialSSH(tunnelCtx, *db.SSH, db.Host, db.Port)
-		if err != nil {
-			return err
-		}
-		host, port, err = splitAddr(addr)
-		if err != nil {
-			return err
-		}
-	}
-	table, err := archive.OpenMySQL(ctx, db.Username, db.Password, host, port, db.Database, job.Table, job.Where)
-	if err != nil {
-		return err
-	}
-	defer table.Close()
-	dest, err := archiveDestination(store)
-	if err != nil {
-		return err
-	}
-	pause := time.Duration(job.PauseMS) * time.Millisecond
-	var lastPersist time.Time
-	result, err := archive.Run(ctx, archive.Request{
-		Database: db.Database, Table: job.Table, Where: job.Where, Year: job.Year,
-		BatchSize: job.BatchSize, DeleteAfter: job.DeleteAfter,
-	}, table, dest, func() { time.Sleep(pause) }, func(p archive.Progress) {
-		job.Phase = p.Phase
-		job.RowsArchived = p.RowsArchived
-		job.RowsDeleted = p.RowsDeleted
-		if p.ObjectKey != "" {
-			job.ObjectKey = p.ObjectKey
-		}
-		if p.MD5 != "" {
-			job.MD5 = p.MD5
-		}
-		now := time.Now()
-		if now.Sub(lastPersist) < 2*time.Second && p.Phase != archive.PhaseDone {
-			return
-		}
-		lastPersist = now
-		_ = a.repo.Put(context.WithoutCancel(ctx), kindArchive, job.ID, *job)
-	})
-	job.ObjectKey = result.Key
-	if len(result.Keys) > 0 {
-		job.ObjectKeys = result.Keys
-		job.ObjectKey = result.Keys[len(result.Keys)-1]
-	}
-	job.MD5 = result.MD5
-	job.RowsArchived = result.RowsArchived
-	job.RowsDeleted = result.RowsDeleted
-	if err == nil {
-		job.Phase = archive.PhaseDone
-	}
-	return err
-}
-
 func rejectUnreadStorage(row Storage) error {
 	if strings.EqualFold(row.Type, storage.TypeGoogleDrive) {
 		return fmt.Errorf("table archive needs a storage that can be read back for MD5; Google Drive reads are not implemented")
@@ -888,6 +714,9 @@ func (a *App) CreateArchivePlan(ctx context.Context, in ArchivePlan) (ArchivePla
 	}
 	if in.PauseMS <= 0 {
 		in.PauseMS = 200
+	}
+	if err := normalizeArchivePlan(&in); err != nil {
+		return ArchivePlan{}, err
 	}
 	in.ID = uuid.NewString()
 	in.Enabled = true
@@ -961,6 +790,9 @@ func (a *App) UpdateArchivePlan(ctx context.Context, id string, in ArchivePlan) 
 	if in.PauseMS <= 0 {
 		in.PauseMS = 200
 	}
+	if err := normalizeArchivePlan(&in); err != nil {
+		return ArchivePlan{}, err
+	}
 	in.ID = existing.ID
 	in.CreatedAt = existing.CreatedAt
 	in.LastRunAt = existing.LastRunAt
@@ -976,20 +808,74 @@ func (a *App) RunArchivePlan(ctx context.Context, id string) (ArchiveJob, error)
 	if err != nil {
 		return ArchiveJob{}, err
 	}
-	year := plan.Year
-	if year == 0 {
-		year = time.Now().UTC().Year()
-	}
-	job, err := a.StartArchive(ctx, ArchiveJob{
-		PlanID: plan.ID, DatabaseID: plan.DatabaseID, StorageID: plan.StorageID,
-		Table: plan.Table, Where: plan.Where, Year: year,
-		BatchSize: plan.BatchSize, PauseMS: plan.PauseMS, DeleteAfter: plan.DeleteAfter,
-	})
+	job, err := a.runOrResumePlanPass(ctx, plan, time.Now().UTC())
 	if err != nil {
 		return ArchiveJob{}, err
 	}
 	a.Audit(ctx, "archive.plan.run", plan.Name)
 	return job, nil
+}
+
+// runOrResumePlanPass continues the pass a plan left unfinished, and starts a
+// new one only when the plan has none. A stopped or failed pass is the same
+// rows half read: starting another job over them would archive them a second
+// time under a new stamp.
+func (a *App) runOrResumePlanPass(ctx context.Context, plan ArchivePlan, now time.Time) (ArchiveJob, error) {
+	jobs, err := a.ListArchives(ctx)
+	if err != nil {
+		return ArchiveJob{}, err
+	}
+	if unfinished := latestUnfinishedPass(jobs, plan.ID); unfinished != nil {
+		return a.ResumeArchive(ctx, unfinished.ID)
+	}
+	return a.StartArchive(ctx, archiveJobOfPlan(plan, now))
+}
+
+// latestUnfinishedPass is the newest pass of one plan that stopped with its
+// batches sealed or failed, or nil when the plan has none.
+func latestUnfinishedPass(jobs []ArchiveJob, planID string) *ArchiveJob {
+	var latest *ArchiveJob
+	for i := range jobs {
+		job := &jobs[i]
+		if job.PlanID != planID {
+			continue
+		}
+		if job.Status != ArchiveStopped && job.Status != ArchiveFailed {
+			continue
+		}
+		if latest == nil || startedAt(*latest).Before(startedAt(*job)) {
+			latest = job
+		}
+	}
+	return latest
+}
+
+func startedAt(job ArchiveJob) time.Time {
+	if !job.StartedAt.IsZero() {
+		return job.StartedAt
+	}
+	if job.QueuedAt != nil {
+		return *job.QueuedAt
+	}
+	return time.Time{}
+}
+
+// archiveJobOfPlan is the job a plan submits. The plan's year 0 means this
+// run's UTC year; the job never carries 0, because the object key is built
+// from it.
+func archiveJobOfPlan(plan ArchivePlan, now time.Time) ArchiveJob {
+	year := plan.Year
+	if year == 0 {
+		year = now.UTC().Year()
+	}
+	return ArchiveJob{
+		PlanID: plan.ID, DatabaseID: plan.DatabaseID, StorageID: plan.StorageID,
+		Table: plan.Table, Where: plan.Where, Year: year,
+		BatchSize: plan.BatchSize, PauseMS: plan.PauseMS, Purge: plan.Purge,
+		Retries: plan.Retries, RunTimeSeconds: plan.RunTimeSeconds,
+		MaxLagSeconds: plan.MaxLagSeconds, MaxThreadsRunning: plan.MaxThreadsRunning,
+		SleepCoef: plan.SleepCoef,
+	}
 }
 
 func (a *App) ColdQuery(ctx context.Context, in ColdRequest) ([]coldquery.Row, error) {
@@ -1277,9 +1163,21 @@ func (a *App) scheduleArchivePass(ctx context.Context, now time.Time) {
 	}
 	jobs, _ := a.ListArchives(ctx)
 	running := map[string]bool{}
-	for _, job := range jobs {
-		if job.Status == "running" && job.PlanID != "" {
+	unfinished := map[string]*ArchiveJob{}
+	for i := range jobs {
+		job := &jobs[i]
+		if job.PlanID == "" {
+			continue
+		}
+		// A job queued for its lane, staging, or purging is in flight: a
+		// second job for the same plan would walk the same rows twice.
+		switch job.Status {
+		case ArchiveQueued, ArchiveRunning, ArchivePurging:
 			running[job.PlanID] = true
+		case ArchiveStopped, ArchiveFailed:
+			if latest := unfinished[job.PlanID]; latest == nil || startedAt(*latest).Before(startedAt(*job)) {
+				unfinished[job.PlanID] = job
+			}
 		}
 	}
 	for _, plan := range plans {
@@ -1289,14 +1187,17 @@ func (a *App) scheduleArchivePass(ctx context.Context, now time.Time) {
 		if !plan.Schedule.IsDue(now, plan.LastRunAt) {
 			continue
 		}
-		year := plan.Year
-		if year == 0 {
-			year = now.Year()
+		if pass := unfinished[plan.ID]; pass != nil {
+			// The next tick continues a pass that stopped at its run-time
+			// limit or failed, instead of walking the same rows again. A
+			// sentinel stop is the operator asking for a stop, so that pass
+			// waits for them to resume it or to disable the plan.
+			if pass.Status == ArchiveStopped && pass.StopReason == "sentinel" {
+				continue
+			}
+			_, _ = a.ResumeArchive(ctx, pass.ID)
+			continue
 		}
-		_, _ = a.StartArchive(ctx, ArchiveJob{
-			PlanID: plan.ID, DatabaseID: plan.DatabaseID, StorageID: plan.StorageID,
-			Table: plan.Table, Where: plan.Where, Year: year,
-			BatchSize: plan.BatchSize, PauseMS: plan.PauseMS, DeleteAfter: plan.DeleteAfter,
-		})
+		_, _ = a.StartArchive(ctx, archiveJobOfPlan(plan, now))
 	}
 }

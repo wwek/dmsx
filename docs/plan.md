@@ -403,6 +403,28 @@ PG 有一个相关但不同的能力：`IncludeSchemas []string` 是"在一个�
 - 完成判据：A2-1 ≈ A2-8 通过；e2e 新增"kill -9 后续做"、"manifest 对账"、"回灌幂等"。
 - 预估：5–7 天。
 
+**M3 完成证据**（2026-12-14，本工作树实跑）：
+
+| 判据 | 用例 | 实测到的事实 |
+| --- | --- | --- |
+| A2-1 | `e2e/archive_stage_test.go: TestArchiveStagesThenPurgesTheManifest` | 12000 行表、谓词命中 3000 行；任务停在 `staged`，`rowsDeleted=0`，主表仍 12000 行、谓词补集仍 9000 行；3 个 parquet 对象；`GET /api/archive/jobs/:id/manifest` 返回 `complete=true`、3000 行、3 批，每批带 objectKey、MD5、首尾主键 |
+| A2-2 | 同上 | `POST .../purge` 后 `purged`、`rowsDeleted=3000`，主表 9000 行，谓词补集一行未少；每批记录的 `deletedRows == rows` |
+| A2-3 | `TestArchiveResumesAfterKill` | 归档 100 万行（每批 2 万）途中 `kill -9`；重启自动续做，`rowsArchived=1000000`，50 个对象无重复、50 条检查点无重复批号；purge 后 `rowsDeleted=1000000`，主表 0 行 |
+| A2-4 | `TestArchiveStagesThenPurgesTheManifest` | purge 前按批主键区间冷查命中 `id=1000`、主库也有该行；purge 后冷查仍命中、主库该区间为 0；检查点行数与对象/manifest 一致 |
+| A2-5 | `TestArchiveRestorePutsRowsBack` | 默认回灌是 dry run（`rows=3000`、`inserted=0`，行数不变）；`apply:true` 后回到 12000 行且 `CHECKSUM TABLE` 与 purge 前相同；再次回灌 `inserted=0`、行数不变 |
+| A2-6 | 同上 | 回灌前后冷查 `id < 101` 都是 100 行 |
+| A2-7 | `TestArchivePurgeQueuesTheSchemaChange` | purge 期间 DDL 全程 `queued`、未出现 `running`；purge 结束后才开跑；DDL 记录 `waitedFor=archive <id> on payments`，审计里有 `ddl.lane ... archive <id>` |
+| A2-8 | `TestArchiveThrottlesAndStopsOnSentinel` | 阈值取本 fixture 空载基线（`Threads_running` 采样值减 1 个探针线程）；一条 `SELECT SLEEP(8)` 占住线程时该轮 `waits>=1` 且记下采样值；`POST .../stop` 后 5 秒内变 `stopped`、`stopReason=sentinel`，已封存批保留、主库一行未删；`resume` 后补满 30 批、主库仍是 30000 行（暂存不删） |
+
+未达成的部分：A2-8 的 `maxLagSeconds` 只有在 dmsx 连的是从库时才有意义，e2e fixture 只有单机，这一项没有实测。代码走 `SHOW REPLICA STATUS` 读 `Seconds_Behind_Source`（兼容 `Seconds_Behind_Master`），查不到就从不让路；要验证得接一台真实从库，制造延迟后再跑同一张表。
+
+顺带修掉的两处：
+
+- 谓词一行都没命中时，原来会把这一轮记为失败（`the pass sealed no batch`），定时计划在「表里还没有旧数据」时会每轮报错。现在按暂存完成结束：0 行、不写清单、`purgeStatus: skipped`（`TestArchiveWithNothingToArchive`、`internal/archive: TestArchiveWithNoMatchingRowSealsNothing`）。
+- `runTimeSeconds`/失败停下的一轮，原来调度器把它当「还在跑」从而永不再来，手动「立即运行」又会新开一轮把同样的行再归档一遍。现在计划到下一轮会续做同一轮（同一 stamp、从检查点继续）；sentinel 停下的一轮不被自动续做，等操作员点头（`TestPlanContinuesItsUnfinishedPass`、`TestScheduleLeavesASentinelStoppedPassAlone`、`TestLatestUnfinishedPassTakesTheNewest`）。
+
+**已知的后果（M3 没有加护栏）**：只暂存、不清除的计划，下一轮会把仍然匹配的行再归档一份——新的 stamp、新的对象，冷查会看到重复行。这是「暂存不删」与「计划重复跑」的组合结果，不是 bug；README 里写明了该怎么办（打开计划的清除，或每轮先处理掉上一轮）。若要根治，建议下一轮加一道护栏：同一个计划上一轮还是 `staged`（清单已写、尚未决定清除）时不再开新一轮，或在计划上把「只归档不删」做成显式模式。
+
 ### M4 · 文件流式备份 + 流式欠账清理（目标 3）
 
 - 内容：restic 集成（探测/版本/口令文件）、文件备份计划与快照记录、`--json` 进度、保留翻译、`check` 与抽样真读、恢复到目标目录；PG 逻辑恢复改流式；清理 `/tmp` 落点（凭据文件迁到 `DMSX_DATA`，gh-ost 工作目录同理）。

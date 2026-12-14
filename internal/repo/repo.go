@@ -89,6 +89,38 @@ func (r *Repo) List(ctx context.Context, kind string, dest any) error {
 	return json.Unmarshal(encoded, dest)
 }
 
+// ListPrefix reads the records of one kind whose id starts with prefix. A run
+// keeps one record per batch under "<run id>:", so this reads one run's
+// batches without walking every batch of every run.
+func (r *Repo) ListPrefix(ctx context.Context, kind, prefix string, dest any) error {
+	rows, err := r.db.QueryContext(ctx,
+		`SELECT body FROM records WHERE kind = ? AND substr(id, 1, ?) = ? ORDER BY id`,
+		kind, len(prefix), prefix)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var raw []json.RawMessage
+	for rows.Next() {
+		var body string
+		if err := rows.Scan(&body); err != nil {
+			return err
+		}
+		raw = append(raw, json.RawMessage(body))
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		return err
+	}
+	if string(encoded) == "null" {
+		encoded = []byte("[]")
+	}
+	return json.Unmarshal(encoded, dest)
+}
+
 // Prune keeps the keep most recently written records of kind.
 func (r *Repo) Prune(ctx context.Context, kind string, keep int) error {
 	_, err := r.db.ExecContext(ctx, `DELETE FROM records WHERE kind = ? AND id NOT IN (

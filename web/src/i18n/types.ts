@@ -262,7 +262,17 @@ export type Messages = {
     yearHint: string
     batchSize: string
     pauseMs: string
-    deleteAfter: string
+    purge: string
+    purgeNow: string
+    purgeStatus: string
+    stop: string
+    resume: string
+    restoreDry: string
+    restoreApply: string
+    confirmPurge: string
+    confirmRestore: string
+    batches: string
+    stoppedBy: string
     start: string
     savePlan: string
     runNow: string

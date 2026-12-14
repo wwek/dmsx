@@ -64,7 +64,7 @@ export function ArchivePage({ database, databases, storages, plans, archives, re
                 year: Number(data.year),
                 batchSize: Number(data.batchSize),
                 pauseMs: Number(data.pauseMs || 200),
-                deleteAfter: (form.elements.namedItem('deleteAfter') as HTMLInputElement).checked,
+                purge: (form.elements.namedItem('purge') as HTMLInputElement).checked,
                 schedule,
                 enabled: edit ? edit.enabled !== false : true,
               }
@@ -159,8 +159,8 @@ export function ArchivePage({ database, databases, storages, plans, archives, re
             <input name="dayOfMonth" type="number" min={1} max={31} defaultValue={edit?.schedule?.dayOfMonth ?? 1} />
           </label>
           <label className="check">
-            <input name="deleteAfter" type="checkbox" defaultChecked={!!edit?.deleteAfter} />
-            <span>{t.archive.deleteAfter}</span>
+            <input name="purge" type="checkbox" defaultChecked={!!edit?.purge} />
+            <span>{t.archive.purge}</span>
           </label>
           <div className="actions">
             <button className="primary" type="submit" disabled={!targets.length || !places.length}>
@@ -191,7 +191,7 @@ export function ArchivePage({ database, databases, storages, plans, archives, re
                   year: Number(data.year),
                   batchSize: Number(data.batchSize),
                   pauseMs: Number(data.pauseMs || 200),
-                  deleteAfter: (form.elements.namedItem('deleteAfterOnce') as HTMLInputElement).checked,
+                  purge: (form.elements.namedItem('purgeOnce') as HTMLInputElement).checked,
                 }),
               })
               form.reset()
@@ -245,8 +245,8 @@ export function ArchivePage({ database, databases, storages, plans, archives, re
             <input name="pauseMs" type="number" defaultValue={200} />
           </label>
           <label className="check">
-            <input name="deleteAfterOnce" type="checkbox" />
-            <span>{t.archive.deleteAfter}</span>
+            <input name="purgeOnce" type="checkbox" />
+            <span>{t.archive.purge}</span>
           </label>
           <button className="primary" type="submit" disabled={!targets.length || !places.length}>
             {t.archive.start}
@@ -363,21 +363,114 @@ export function ArchivePage({ database, databases, storages, plans, archives, re
                   deleted: row.rowsDeleted || 0,
                 })}
               </span>
-              {row.error ? <span className="err">{row.error}</span> : null}
-              {row.status === 'running' ? (
-                <button
-                  className="ghost"
-                  type="button"
-                  onClick={() =>
-                    act(async () => {
-                      await api(`/api/runs/${row.id}/cancel`, { method: 'POST' })
-                      await refresh()
-                    })
-                  }
-                >
-                  {t.common.cancel}
-                </button>
+              {row.batches ? (
+                <span className="muted">
+                  {t.archive.batches}: {row.batches}
+                  {row.purgeStatus ? ` · ${t.archive.purgeStatus}: ${row.purgeStatus}` : ''}
+                </span>
               ) : null}
+              {row.manifestKey ? <span className="muted">{row.manifestKey}</span> : null}
+              {row.stopReason ? (
+                <span className="muted">
+                  {t.archive.stoppedBy}: {row.stopReason}
+                </span>
+              ) : null}
+              {row.purgeError ? <span className="err">{row.purgeError}</span> : null}
+              {row.error ? <span className="err">{row.error}</span> : null}
+              <div className="actions">
+                {row.status === 'running' ? (
+                  <>
+                    <button
+                      className="ghost"
+                      type="button"
+                      onClick={() =>
+                        act(async () => {
+                          await api(`/api/archive/jobs/${row.id}/stop`, { method: 'POST' })
+                          await refresh()
+                        })
+                      }
+                    >
+                      {t.archive.stop}
+                    </button>
+                    <button
+                      className="ghost"
+                      type="button"
+                      onClick={() =>
+                        act(async () => {
+                          await api(`/api/runs/${row.id}/cancel`, { method: 'POST' })
+                          await refresh()
+                        })
+                      }
+                    >
+                      {t.common.cancel}
+                    </button>
+                  </>
+                ) : null}
+                {row.status === 'stopped' || row.status === 'failed' ? (
+                  <button
+                    className="ghost"
+                    type="button"
+                    onClick={() =>
+                      act(async () => {
+                        await api(`/api/archive/jobs/${row.id}/resume`, { method: 'POST' })
+                        await refresh()
+                      })
+                    }
+                  >
+                    {t.archive.resume}
+                  </button>
+                ) : null}
+                {row.status === 'staged' ? (
+                  <button
+                    className="danger"
+                    type="button"
+                    onClick={() => {
+                      if (!window.confirm(t.archive.confirmPurge)) return
+                      act(async () => {
+                        await api(`/api/archive/jobs/${row.id}/purge`, { method: 'POST' })
+                        await refresh()
+                      })
+                    }}
+                  >
+                    {t.archive.purgeNow}
+                  </button>
+                ) : null}
+                {row.status === 'staged' || row.status === 'purged' ? (
+                  <>
+                    <button
+                      className="ghost"
+                      type="button"
+                      onClick={() =>
+                        act(async () => {
+                          await api(`/api/archive/jobs/${row.id}/restore`, {
+                            method: 'POST',
+                            body: JSON.stringify({}),
+                          })
+                          await refresh()
+                        })
+                      }
+                    >
+                      {t.archive.restoreDry}
+                    </button>
+                    <button
+                      className="ghost"
+                      type="button"
+                      onClick={() => {
+                        if (!window.confirm(t.archive.confirmRestore)) return
+                        act(async () => {
+                          await api(`/api/archive/jobs/${row.id}/restore`, {
+                            method: 'POST',
+                            body: JSON.stringify({ apply: true }),
+                          })
+                          await refresh()
+                        })
+                      }}
+                    >
+                      {t.archive.restoreApply}
+                    </button>
+                  </>
+                ) : null}
+              </div>
             </article>
           ))}
           {!archives.length ? <p className="muted">{t.archive.empty}</p> : null}

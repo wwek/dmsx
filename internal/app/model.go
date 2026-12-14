@@ -19,6 +19,8 @@ const (
 	kindRun         = "backup_run"
 	kindArchive     = "archive_job"
 	kindArchivePlan = "archive_plan"
+	kindArchivePart = "archive_batch"
+	kindArcRestore  = "archive_restore"
 	kindDDL         = "ddl_run"
 	kindOperator    = "operator"
 	kindRestore     = "restore"
@@ -324,49 +326,165 @@ type RestoreRun struct {
 	FinishedAt     *time.Time `json:"finishedAt,omitempty"`
 }
 
+// The statuses an archive job moves through. Staging writes objects and
+// never deletes a row; purging is the separate stage that does.
+const (
+	ArchiveQueued  = "queued"
+	ArchiveRunning = "running"
+	ArchiveStaged  = "staged"
+	ArchiveStopped = "stopped"
+	ArchivePurging = "purging"
+	ArchivePurged  = "purged"
+	ArchiveFailed  = "failed"
+)
+
 type ArchivePlan struct {
-	ID          string            `json:"id"`
-	Name        string            `json:"name"`
-	DatabaseID  string            `json:"databaseId"`
-	StorageID   string            `json:"storageId"`
-	Table       string            `json:"table"`
-	Where       string            `json:"where"`
-	Year        int               `json:"year"` // 0 = UTC year of the run
-	BatchSize   int               `json:"batchSize"`
-	PauseMS     int               `json:"pauseMs"`
-	DeleteAfter bool              `json:"deleteAfter"`
-	Enabled     bool              `json:"enabled"`
-	Schedule    schedule.Schedule `json:"schedule"`
-	LastRunAt   *time.Time        `json:"lastRunAt,omitempty"`
-	CreatedAt   time.Time         `json:"createdAt"`
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	DatabaseID string `json:"databaseId"`
+	StorageID  string `json:"storageId"`
+	Table      string `json:"table"`
+	Where      string `json:"where"`
+	Year       int    `json:"year"` // 0 = UTC year of the run
+	BatchSize  int    `json:"batchSize"`
+	PauseMS    int    `json:"pauseMs"`
+	// Purge runs the purge stage right after staging, for every job of this
+	// plan. It is off by default: a plan stages and waits for an operator.
+	Purge bool `json:"purge,omitempty"`
+	// The low-impact knobs a run inherits. See ArchiveJob for what each one
+	// does; 0 keeps the default.
+	Retries           int               `json:"retries,omitempty"`
+	RunTimeSeconds    int               `json:"runTimeSeconds,omitempty"`
+	MaxLagSeconds     int               `json:"maxLagSeconds,omitempty"`
+	MaxThreadsRunning int               `json:"maxThreadsRunning,omitempty"`
+	SleepCoef         float64           `json:"sleepCoef,omitempty"`
+	Enabled           bool              `json:"enabled"`
+	Schedule          schedule.Schedule `json:"schedule"`
+	LastRunAt         *time.Time        `json:"lastRunAt,omitempty"`
+	CreatedAt         time.Time         `json:"createdAt"`
 }
 
+// ArchiveJob is one staging pass and, when asked for, its purge.
 type ArchiveJob struct {
-	ID           string   `json:"id"`
-	PlanID       string   `json:"planId,omitempty"`
-	DatabaseID   string   `json:"databaseId"`
-	StorageID    string   `json:"storageId"`
-	Table        string   `json:"table"`
-	Where        string   `json:"where"`
-	Year         int      `json:"year"`
-	BatchSize    int      `json:"batchSize"`
-	PauseMS      int      `json:"pauseMs"`
-	DeleteAfter  bool     `json:"deleteAfter"`
-	Status       string   `json:"status"`
-	Phase        string   `json:"phase,omitempty"`
+	ID         string `json:"id"`
+	PlanID     string `json:"planId,omitempty"`
+	DatabaseID string `json:"databaseId"`
+	StorageID  string `json:"storageId"`
+	Table      string `json:"table"`
+	Where      string `json:"where"`
+	// Database is the schema this job archives, fixed when the job is
+	// created, so changing the connection's default database does not move a
+	// resumed pass to another schema.
+	Database  string `json:"database,omitempty"`
+	Year      int    `json:"year"`
+	BatchSize int    `json:"batchSize"`
+	PauseMS   int    `json:"pauseMs"`
+	// Purge asks for the purge stage to follow staging in this job. Without
+	// it the job stops at staged and the rows stay in the primary table.
+	Purge bool `json:"purge,omitempty"`
+	// Retries is the attempts a fetch or a delete gets while the row is
+	// locked elsewhere. RunTimeSeconds stops staging once the pass has run
+	// that long, so a schedule can share one big table over several passes.
+	// MaxLagSeconds and MaxThreadsRunning hold the pass while the server is
+	// over them. SleepCoef scales the pause with the last batch's duration.
+	Retries           int     `json:"retries,omitempty"`
+	RunTimeSeconds    int     `json:"runTimeSeconds,omitempty"`
+	MaxLagSeconds     int     `json:"maxLagSeconds,omitempty"`
+	MaxThreadsRunning int     `json:"maxThreadsRunning,omitempty"`
+	SleepCoef         float64 `json:"sleepCoef,omitempty"`
+	// Sentinel is the file that stops staging between batches. dmsx fills it
+	// under its data directory when the field is empty.
+	Sentinel string `json:"sentinel,omitempty"`
+
+	Status string `json:"status"`
+	Phase  string `json:"phase,omitempty"`
+	// Stamp names this run's objects; batches of a resumed pass keep it.
+	Stamp        string   `json:"stamp,omitempty"`
+	ManifestKey  string   `json:"manifestKey,omitempty"`
+	Batches      int      `json:"batches"`
 	ObjectKey    string   `json:"objectKey"`
 	ObjectKeys   []string `json:"objectKeys,omitempty"`
 	MD5          string   `json:"md5"`
 	RowsArchived int64    `json:"rowsArchived"`
-	RowsDeleted  int64    `json:"rowsDeleted"`
-	Error        string   `json:"error"`
-	Log          string   `json:"log"`
+	// RowsDeleted is the purge stage's count. Staging leaves it at zero.
+	RowsDeleted int64 `json:"rowsDeleted"`
+
+	// PurgeStatus is empty, running, done, stopped or failed. It is separate
+	// from Status because a purge can stop and be started again.
+	PurgeStatus string `json:"purgeStatus,omitempty"`
+	PurgeError  string `json:"purgeError,omitempty"`
+	// StopReason names a graceful staging stop: sentinel or run_time.
+	StopReason string `json:"stopReason,omitempty"`
+	// Waits, LastLagSeconds and LastThreadsRunning are what the throttle saw.
+	Waits              int    `json:"waits,omitempty"`
+	LastLagSeconds     int64  `json:"lastLagSeconds,omitempty"`
+	LastThreadsRunning int64  `json:"lastThreadsRunning,omitempty"`
+	LastRestoreID      string `json:"lastRestoreId,omitempty"`
+
+	Error string `json:"error"`
+	Log   string `json:"log"`
 	// QueuedAt is when the operator submitted the job; StartedAt is when the
 	// database's lane was granted, and WaitedFor names what it queued behind.
 	QueuedAt   *time.Time `json:"queuedAt,omitempty"`
 	WaitedFor  string     `json:"waitedFor,omitempty"`
 	StartedAt  time.Time  `json:"startedAt"`
+	StagedAt   *time.Time `json:"stagedAt,omitempty"`
+	PurgedAt   *time.Time `json:"purgedAt,omitempty"`
+	ResumedAt  *time.Time `json:"resumedAt,omitempty"`
 	FinishedAt *time.Time `json:"finishedAt,omitempty"`
+}
+
+// ArchiveBatch is one sealed batch: the checkpoint a resumed pass starts
+// after, and the row range the purge stage deletes.
+type ArchiveBatch struct {
+	ID        string    `json:"id"`
+	JobID     string    `json:"jobId"`
+	Number    int       `json:"number"`
+	ObjectKey string    `json:"objectKey"`
+	MD5       string    `json:"md5"`
+	Rows      int64     `json:"rows"`
+	FirstKey  []string  `json:"firstKey"`
+	LastKey   []string  `json:"lastKey"`
+	AfterKey  []string  `json:"afterKey"`
+	SealedAt  time.Time `json:"sealedAt"`
+
+	DeletedRows  int64      `json:"deletedRows,omitempty"`
+	PurgedAt     *time.Time `json:"purgedAt,omitempty"`
+	PurgeError   string     `json:"purgeError,omitempty"`
+	RestoredRows int64      `json:"restoredRows,omitempty"`
+	RestoredAt   *time.Time `json:"restoredAt,omitempty"`
+}
+
+// ArchiveRestore is one restore of an archived run. A dry run counts the rows
+// it would write and touches nothing.
+type ArchiveRestore struct {
+	ID         string     `json:"id"`
+	JobID      string     `json:"jobId"`
+	DatabaseID string     `json:"databaseId"`
+	Database   string     `json:"database"`
+	Table      string     `json:"table"`
+	DryRun     bool       `json:"dryRun"`
+	Status     string     `json:"status"`
+	Batches    int        `json:"batches"`
+	Rows       int64      `json:"rows"`
+	Inserted   int64      `json:"inserted"`
+	Error      string     `json:"error"`
+	StartedAt  time.Time  `json:"startedAt"`
+	FinishedAt *time.Time `json:"finishedAt,omitempty"`
+}
+
+// ArchiveRestoreRequest is the operator's restore of an archived run. An empty
+// host, port or username means the job's own connection.
+type ArchiveRestoreRequest struct {
+	Host     string `json:"host"`
+	Port     int    `json:"port"`
+	Username string `json:"username"`
+	Password string `json:"password"`
+	Database string `json:"database"`
+	Table    string `json:"table"`
+	// Apply writes the rows. Without it the restore is a dry run that counts
+	// what it would write.
+	Apply bool `json:"apply"`
 }
 
 // DDLRun is one structure change. Its phase says where it is, because "running"

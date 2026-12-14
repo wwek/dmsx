@@ -200,7 +200,12 @@ export type ArchivePlan = {
   year: number
   batchSize: number
   pauseMs?: number
-  deleteAfter?: boolean
+  purge?: boolean
+  retries?: number
+  runTimeSeconds?: number
+  maxLagSeconds?: number
+  maxThreadsRunning?: number
+  sleepCoef?: number
   enabled?: boolean
   schedule?: {
     type?: string
@@ -218,18 +223,42 @@ export type ArchiveJob = {
   storageId?: string
   table: string
   year: number
+  database?: string
   status: string
   phase?: string
   objectKey?: string
   objectKeys?: string[]
+  manifestKey?: string
+  batches?: number
   md5?: string
   rowsArchived?: number
   rowsDeleted?: number
+  purgeStatus?: string
+  purgeError?: string
+  stopReason?: string
+  waits?: number
+  lastThreadsRunning?: number
   error?: string
   queuedAt?: string
   waitedFor?: string
   startedAt?: string
+  stagedAt?: string
+  purgedAt?: string
   finishedAt?: string
+}
+
+export type ArchiveBatch = {
+  id: string
+  jobId: string
+  number: number
+  objectKey: string
+  md5: string
+  rows: number
+  firstKey?: string[]
+  lastKey?: string[]
+  deletedRows?: number
+  purgedAt?: string
+  purgeError?: string
 }
 
 export type WalSegment = {

@@ -103,15 +103,27 @@ func (a *App) recoverInterrupted() {
 	_ = a.repo.List(context.Background(), kindArchive, &jobs)
 	for _, job := range jobs {
 		switch job.Status {
-		case "running":
-			job.Status = "failed"
-			job.Error = "dmsx stopped before the archive finished"
-			job.FinishedAt = &now
-			_ = a.repo.Put(context.Background(), kindArchive, job.ID, job)
-		case "queued":
-			job.Status = "failed"
-			job.Error = "dmsx stopped before this archive started"
-			job.FinishedAt = &now
+		case ArchiveRunning, ArchiveQueued:
+			// Staging only writes objects, so a pass a restart interrupted is
+			// continued from its last sealed batch instead of being thrown
+			// away. Its lane is free: the registry lives in this process.
+			job.Status = ArchiveQueued
+			job.Error = ""
+			job.StopReason = ""
+			job.ResumedAt = &now
+			if err := a.repo.Put(context.Background(), kindArchive, job.ID, job); err != nil {
+				continue
+			}
+			jobCtx, cancel := context.WithCancel(a.root)
+			a.track(job.ID, cancel)
+			go a.executeArchive(jobCtx, job)
+		case ArchivePurging:
+			// A purge deletes rows. It is recorded as stopped and waits for
+			// the operator to ask for it again, which resumes from the
+			// batches it had not deleted.
+			job.Status = ArchiveStaged
+			job.PurgeStatus = "stopped"
+			job.PurgeError = "dmsx stopped during the purge; start it again to continue from the batches it had not deleted"
 			_ = a.repo.Put(context.Background(), kindArchive, job.ID, job)
 		}
 	}
@@ -306,7 +318,10 @@ func (a *App) DeleteDatabase(ctx context.Context, id string) error {
 		if job.DatabaseID != id {
 			continue
 		}
-		if err := a.deleteObjects(ctx, job.StorageID, append(job.ObjectKeys, job.ObjectKey)...); err != nil {
+		if err := a.deleteObjects(ctx, job.StorageID, archiveJobKeys(job)...); err != nil {
+			return err
+		}
+		if err := a.deleteArchiveRecords(ctx, job.ID); err != nil {
 			return err
 		}
 		if err := a.repo.Delete(ctx, kindArchive, job.ID); err != nil {

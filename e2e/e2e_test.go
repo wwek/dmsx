@@ -93,21 +93,30 @@ func TestMySQLBackupArchiveAndColdQuery(t *testing.T) {
 		t.Fatalf("dump missing table data:\n%s", truncate(body))
 	}
 
+	// Staging on its own: the rows must stay in the primary table.
 	job := postJSON(t, "/api/archive/jobs", map[string]any{
 		"databaseId": database["id"], "storageId": storage["id"],
 		"table": "orders", "where": "create_time < '2025-01-01'", "year": 2024,
-		"batchSize": 5000, "deleteAfter": true,
+		"batchSize": 5000,
 	})
-	archived := waitArchive(t, job["id"].(string))
-	if archived["status"] != "success" {
-		t.Fatalf("archive %+v", archived)
+	staged := waitArchive(t, job["id"].(string))
+	if staged["status"] != "staged" {
+		t.Fatalf("stage %+v", staged)
 	}
-	if archived["rowsArchived"].(float64) != 2 || archived["rowsDeleted"].(float64) != 2 {
-		t.Fatalf("archive counts %+v", archived)
+	if staged["rowsArchived"].(float64) != 2 || staged["rowsDeleted"].(float64) != 0 {
+		t.Fatalf("stage counts %+v", staged)
 	}
-	objectKey, _ := archived["objectKey"].(string)
+	objectKey, _ := staged["objectKey"].(string)
 	if !strings.HasPrefix(objectKey, "dms_archives/shop/orders/2024_archive_") || !strings.HasSuffix(objectKey, ".parquet") {
-		t.Fatalf("object key %v", archived["objectKey"])
+		t.Fatalf("object key %v", staged["objectKey"])
+	}
+	if left := mysqlCount(t); left != "3" {
+		t.Fatalf("staging deleted rows: %s left", left)
+	}
+	postJSON(t, "/api/archive/jobs/"+job["id"].(string)+"/purge", nil)
+	archived := waitArchive(t, job["id"].(string))
+	if archived["status"] != "purged" {
+		t.Fatalf("purge %+v", archived)
 	}
 	left := mysqlCount(t)
 	if left != "1" {
@@ -132,10 +141,10 @@ func TestMySQLBackupArchiveAndColdQuery(t *testing.T) {
 	events := postJSON(t, "/api/archive/jobs", map[string]any{
 		"databaseId": database["id"], "storageId": storage["id"],
 		"table": "events", "where": "create_time < '2025-01-01'", "year": 2024,
-		"batchSize": 5000, "deleteAfter": true,
+		"batchSize": 5000, "purge": true,
 	})
 	archivedEvents := waitArchive(t, events["id"].(string))
-	if archivedEvents["status"] != "success" {
+	if archivedEvents["status"] != "purged" {
 		t.Fatalf("archive %+v", archivedEvents)
 	}
 	if archivedEvents["rowsArchived"].(float64) != 12000 || archivedEvents["rowsDeleted"].(float64) != 12000 {
@@ -536,10 +545,10 @@ func TestMySQLArchiveToS3AndColdQuery(t *testing.T) {
 	job := postJSON(t, "/api/archive/jobs", map[string]any{
 		"databaseId": database["id"], "storageId": storage["id"],
 		"table": "orders", "where": "create_time < '2025-01-01'", "year": 2024,
-		"batchSize": 5000, "deleteAfter": true,
+		"batchSize": 5000, "purge": true,
 	})
 	archived := waitArchive(t, job["id"].(string))
-	if archived["status"] != "success" {
+	if archived["status"] != "purged" {
 		t.Fatalf("archive %+v\nrequests %v", archived, bucket.trace())
 	}
 	if archived["rowsArchived"].(float64) != 2 || archived["rowsDeleted"].(float64) != 2 {
@@ -547,13 +556,26 @@ func TestMySQLArchiveToS3AndColdQuery(t *testing.T) {
 	}
 
 	// The upload landed under the storage prefix, and the object that was
-	// read back for the MD5 check is the one that was written.
+	// read back for the MD5 check is the one that was written. The run's
+	// manifest sits beside it.
 	keys := bucket.keys("archives")
-	if len(keys) != 1 {
+	if len(keys) != 2 {
 		t.Fatalf("objects %v\nrequests %v", keys, bucket.trace())
 	}
-	if !strings.HasPrefix(keys[0], "dmsx/dms_archives/shop/orders/2024_archive_") || !strings.HasSuffix(keys[0], ".parquet") {
-		t.Fatalf("object key %v\nrequests %v", keys[0], bucket.trace())
+	parquet, manifest := "", ""
+	for _, key := range keys {
+		switch {
+		case strings.HasSuffix(key, ".parquet"):
+			parquet = key
+		case strings.HasSuffix(key, ".manifest.json"):
+			manifest = key
+		}
+	}
+	if !strings.HasPrefix(parquet, "dmsx/dms_archives/shop/orders/2024_archive_") {
+		t.Fatalf("object key %v\nrequests %v", keys, bucket.trace())
+	}
+	if !strings.HasPrefix(manifest, "dmsx/dms_archives/shop/orders/2024_archive_") {
+		t.Fatalf("manifest key %v\nrequests %v", keys, bucket.trace())
 	}
 	if left := mysqlCount(t); left != "1" {
 		t.Fatalf("rows left in mysql: %s\nrequests %v", left, bucket.trace())
@@ -622,10 +644,10 @@ func TestMySQLArchiveToQiniuAndColdQuery(t *testing.T) {
 	job := postJSON(t, "/api/archive/jobs", map[string]any{
 		"databaseId": database["id"], "storageId": storage["id"],
 		"table": "orders", "where": "create_time < '2025-01-01'", "year": 2024,
-		"batchSize": 5000, "deleteAfter": true,
+		"batchSize": 5000, "purge": true,
 	})
 	archived := waitArchive(t, job["id"].(string))
-	if archived["status"] != "success" {
+	if archived["status"] != "purged" {
 		t.Fatalf("archive %+v\nrequests %v", archived, bucket.trace())
 	}
 	if archived["rowsArchived"].(float64) != 2 || archived["rowsDeleted"].(float64) != 2 {
@@ -633,11 +655,17 @@ func TestMySQLArchiveToQiniuAndColdQuery(t *testing.T) {
 	}
 
 	keys := bucket.keys("qiniu-archive")
-	if len(keys) != 1 {
+	if len(keys) != 2 {
 		t.Fatalf("objects %v\nrequests %v", keys, bucket.trace())
 	}
-	if !strings.HasPrefix(keys[0], "qi/dms_archives/shop/orders/2024_archive_") || !strings.HasSuffix(keys[0], ".parquet") {
-		t.Fatalf("object key %v\nrequests %v", keys[0], bucket.trace())
+	parquet := ""
+	for _, key := range keys {
+		if strings.HasSuffix(key, ".parquet") {
+			parquet = key
+		}
+	}
+	if !strings.HasPrefix(parquet, "qi/dms_archives/shop/orders/2024_archive_") {
+		t.Fatalf("object key %v\nrequests %v", keys, bucket.trace())
 	}
 	if left := mysqlCount(t); left != "1" {
 		t.Fatalf("rows left in mysql: %s\nrequests %v", left, bucket.trace())
@@ -771,8 +799,12 @@ func waitArchive(t *testing.T, id string) map[string]any {
 	deadline := time.Now().Add(60 * time.Second)
 	for time.Now().Before(deadline) {
 		for _, row := range getArray(t, "/api/archive/jobs") {
-			if row["id"] == id && row["status"] != "running" && row["status"] != "queued" {
-				return row
+			status, _ := row["status"].(string)
+			switch status {
+			case "staged", "purged", "stopped", "failed":
+				if row["id"] == id {
+					return row
+				}
 			}
 		}
 		time.Sleep(300 * time.Millisecond)

@@ -314,6 +314,66 @@ func registerAPI(r gin.IRoutes, application *app.App) {
 		}
 		c.JSON(http.StatusAccepted, row)
 	})
+	r.GET("/api/archive/jobs/:id", func(c *gin.Context) {
+		row, err := application.GetArchive(c.Request.Context(), c.Param("id"))
+		respond(c, row, err)
+	})
+	// batches is the delete list: one checkpoint per sealed batch.
+	r.GET("/api/archive/jobs/:id/batches", func(c *gin.Context) {
+		rows, err := application.ListArchiveBatches(c.Request.Context(), c.Param("id"))
+		respond(c, rows, err)
+	})
+	// manifest is the sealed list of objects a purge is allowed to act on.
+	r.GET("/api/archive/jobs/:id/manifest", func(c *gin.Context) {
+		body, name, err := application.OpenArchiveManifest(c.Request.Context(), c.Param("id"))
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		defer body.Close()
+		c.Header("Content-Type", "application/json; charset=utf-8")
+		c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=%q", name))
+		_, _ = io.Copy(c.Writer, body)
+	})
+	// purge deletes the rows a staged run holds. It refuses a run that did not
+	// finish staging or whose manifest is missing.
+	r.POST("/api/archive/jobs/:id/purge", func(c *gin.Context) {
+		row, err := application.StartPurge(c.Request.Context(), c.Param("id"))
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		c.JSON(http.StatusAccepted, row)
+	})
+	r.POST("/api/archive/jobs/:id/resume", func(c *gin.Context) {
+		row, err := application.ResumeArchive(c.Request.Context(), c.Param("id"))
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		c.JSON(http.StatusAccepted, row)
+	})
+	// stop asks a staging pass to stop between batches and keeps its batches.
+	r.POST("/api/archive/jobs/:id/stop", func(c *gin.Context) {
+		row, err := application.StopArchive(c.Request.Context(), c.Param("id"))
+		respond(c, row, err)
+	})
+	r.POST("/api/archive/jobs/:id/restore", func(c *gin.Context) {
+		var in app.ArchiveRestoreRequest
+		if !bindJSON(c, &in) {
+			return
+		}
+		row, err := application.StartArchiveRestore(c.Request.Context(), c.Param("id"), in)
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		c.JSON(http.StatusAccepted, row)
+	})
+	r.GET("/api/archive/restores", func(c *gin.Context) {
+		rows, err := application.ListArchiveRestores(c.Request.Context())
+		respond(c, rows, err)
+	})
 	r.POST("/api/cold-query", func(c *gin.Context) {
 		var in app.ColdRequest
 		if !bindJSON(c, &in) {

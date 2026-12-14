@@ -12,7 +12,7 @@ Source: https://github.com/wwek/dmsx
 
 ## Disclaimer
 
-dmsx exports, deletes, and replaces data in the databases you point it at. After an archive is confirmed, it deletes those rows from the primary database. An online schema change swaps out the live table. A wrong storage setting, a backup that stops halfway, or a restore you never rehearsed can leave the data unrecoverable.
+dmsx exports, deletes, and replaces data in the databases you point it at. An archive only writes its rows to storage; the rows leave the primary database when you purge that run after reading its manifest. An online schema change swaps out the live table. A wrong storage setting, a backup that stops halfway, or a restore you never rehearsed can leave the data unrecoverable.
 
 By using it, you accept the full consequence of loss, corruption, and failed recovery. The author and contributors give no warranty, and they do not accept claims of the form “I used dmsx and the data is gone.” Rehearse backup and restore on a copy before you delete rows or cut over a production table.
 
@@ -30,7 +30,20 @@ The machine running dmsx does not keep a second full copy of the backup on its o
 
 ### Archive old rows
 
-Move old rows of one table to archive storage, using a condition such as time. After the archive file is confirmed complete, those rows are removed from the primary database so the live disk can be reused.
+Move old rows of one table to archive storage, using a condition such as time. An archive runs in three stages: **stage → manifest → purge**.
+
+- Staging only reads the primary table and writes storage. Each batch becomes a Parquet object, is read back and checked against its MD5, and is then recorded as a checkpoint. Staging **deletes no row**.
+- When the pass reaches the end of the filter it writes a manifest (`*.manifest.json`) naming each batch's object key, row count, MD5 and primary-key range. The run ends as `staged`, and the primary row count is unchanged.
+- Purging is a separate call. dmsx opens the manifest and deletes each batch's rows by primary key (`DELETE ... WHERE (key) IN (...)`), recording the progress on the run and the batch. A purge that stops can be started again and continues from the batches it had not deleted.
+- A pass that is interrupted — process exit, `kill -9`, a stop file — resumes after the last sealed checkpoint when dmsx starts again. It does not re-upload a sealed object and does not delete a row twice.
+
+A plan's purge switch is off by default, so a scheduled archive only stages. Turn it on per plan, or purge a staged run by hand when you have read its manifest.
+
+A staging-only plan keeps finding the same rows: staging deletes nothing, so its next turn archives them again under a new stamp, and a cold query then sees them twice. A plan that keeps running without deleting should either turn its purge on, or clear the previous run's staged result before the next turn.
+
+A pass whose filter matches no row is still a finished pass: zero rows, no manifest, and no purge (the run records `purgeStatus: skipped`).
+
+To bring rows back, restore the run: dmsx reads the manifest's objects and writes the rows with `INSERT IGNORE` into the original table, or into a database and table you name. The default is a dry run that only counts the rows; running the same restore twice leaves one copy.
 
 ### Look up history
 
@@ -77,7 +90,7 @@ The image includes the usual database client tools. The page is published only o
 | --- | --- |
 | Databases | MySQL, MariaDB, PostgreSQL (logical and physical), MongoDB |
 | Storage | S3, Qiniu, a local directory, SFTP, FTP, Azure Blob, Google Drive, SMB, rclone |
-| Jobs | Scheduled backup, multi-database selection, retention, per-database restore, single-table archive, history lookup, online schema change |
+| Jobs | Scheduled backup, multi-database selection, retention, per-database restore, single-table archive (stage/manifest/purge), archive restore, history lookup, online schema change |
 | Page | `127.0.0.1:8080` by default, override with `DMSX_ADDR` |
 | Data directory | `DMSX_DATA`. The binary defaults to `./data`. The container uses `/var/lib/dmsx` |
 | Metadata repo | SQLite file in the data directory (connections, plans, runs). Backup bytes are not stored there |
@@ -97,11 +110,17 @@ S3 and Qiniu keep a single 16 MiB part in flight, roll to the next object at 100
 
 ### Archive and history lookup
 
-A MySQL cursor streams the `WHERE` rows into an in-memory Parquet file and uploads one object:
+A MySQL cursor streams the `WHERE` rows into an in-memory Parquet file and uploads one object. The objects of one pass share a stamp, one file per batch:
 
-`dms_archives/<database>/<table>/<year>_archive.parquet`
+`dms_archives/<database>/<table>/<year>_archive_<stamp>_<batch>.parquet`
 
-dmsx re-reads the object and checks the MD5 before deleting rows, 5000 at a time. A later archive for the same year is stored beside the earlier file.
+After a batch is uploaded, dmsx reads the object back and compares the MD5. Only then is the batch recorded as a checkpoint: batch number, object key, row count, MD5, first and last primary key. Checkpoints live in the metadata repository, so a restarted process knows which key to continue after. A checkpoint that cannot be written stops the pass — continuing would archive rows nobody can account for.
+
+Staging deletes nothing. The manifest is written to `dms_archives/<database>/<table>/<year>_archive_<stamp>.manifest.json` and the run ends as `staged`. The purge stage opens each object the manifest names, reads its primary keys and deletes them in batches (one statement per 500 keys), then marks that batch purged; the run ends as `purged`. Before it starts, the purge checks that the manifest is in the storage and that every batch has an object and its MD5; a missing manifest means no deletion.
+
+A `year` of 0 means the UTC year of the run, for a scheduled job and a job created through the API alike.
+
+For low impact: `pauseMs` is the floor between batches, and `sleepCoef` makes the pause follow the previous batch's duration. `runTimeSeconds` stops a pass gracefully once it has run that long (status `stopped`); a plan's next turn continues that same pass from its checkpoint instead of walking the rows again under a new stamp, and an ad-hoc pass waits for the operator to resume it. A sentinel stop is not picked up by the schedule: that is the operator asking for a stop, so the pass waits for them. `maxThreadsRunning` makes the pass wait while `Threads_running` is over it; `maxLagSeconds` yields while the server is itself a replica and its delay is over it (the `Seconds_Behind_Source` column of `SHOW REPLICA STATUS`; with no replica there, the check has nothing to read). A deadlock or a lock wait timeout on a read or a delete is retried `retries` times. A sentinel file in the data directory stops the pass before its next batch (within five seconds) and keeps the batches it sealed.
 
 History lookup uses in-process DuckDB. S3 and Qiniu are read through httpfs. A local destination is read from the directory. A filter is parsed rather than scanned. It accepts a column compared with a constant (`=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`), `AND`, `OR`, `NOT`, parentheses, `IN (constants)`, `IS [NOT] NULL` and `LIKE 'constant'`. A function call, a subquery, a `SELECT`, a table function or a placeholder is rejected. Results use `LIMIT 100`.
 
@@ -132,7 +151,7 @@ The console lives in `web/` (Vite + React 19 + TypeScript, zh/en). `npm run buil
 
 GitHub Actions runs both on push and pull request.
 
-Go 1.26 is required. The e2e test starts MySQL 8.4 with `e2e/docker-compose.yml`, then runs a logical backup, an archive that deletes rows, and a history lookup.
+Go 1.26 is required. The e2e test starts MySQL 8.4 with `e2e/docker-compose.yml`, then runs a logical backup, a three-stage archive (stage → manifest → purge), a pass killed and resumed, a restore of the archived rows, and a history lookup. Its data stays under `e2e/.local/`, not on the system disk.
 
 ## Thanks
 
