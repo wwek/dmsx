@@ -15,7 +15,12 @@ import (
 )
 
 func (a *App) ensureWalStreamer(cfg BackupConfig) {
+	// WAL segments come from pg_receivewal. A MySQL physical plan has binlogs,
+	// not WAL, and dmsx does not archive them.
 	if !cfg.WalEnabled || cfg.Method != "physical" {
+		return
+	}
+	if db, err := a.database(context.WithoutCancel(a.root), cfg.DatabaseID); err != nil || db.Engine != engine.PostgreSQL {
 		return
 	}
 	key := "wal:" + cfg.DatabaseID

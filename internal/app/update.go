@@ -170,6 +170,9 @@ func (a *App) validateConfig(ctx context.Context, in *BackupConfig) error {
 			}
 			in.PhysicalMode = "full"
 			in.PhysicalCodec = ""
+			// WAL archiving is pg_receivewal. A MySQL plan keeps no binlog
+			// copy, so the switch is cleared rather than silently ignored.
+			in.WalEnabled = false
 		} else {
 			switch in.PhysicalMode {
 			case "", "full", "full_incr":
