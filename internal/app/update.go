@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"dmsx/internal/engine"
 	"dmsx/internal/sqlident"
@@ -11,7 +12,8 @@ import (
 )
 
 // UpdateDatabase changes a registered connection. An empty password or empty
-// SSH secret keeps the sealed value already in the metadata repo.
+// SSH secret keeps the sealed value already in the metadata repo. A body that
+// carries no scope keeps the scope already stored.
 func (a *App) UpdateDatabase(ctx context.Context, id string, in Database) (Database, error) {
 	existing, err := a.database(ctx, id)
 	if err != nil {
@@ -20,17 +22,22 @@ func (a *App) UpdateDatabase(ctx context.Context, id string, in Database) (Datab
 	if err := checkEngine(in.Engine); err != nil {
 		return Database{}, err
 	}
-	if in.Name == "" || in.Host == "" || in.Username == "" || in.Database == "" || in.Port <= 0 {
-		return Database{}, fmt.Errorf("name, host, port, username and database are required")
+	if in.Scope == nil && in.Database == "" {
+		in.Scope = existing.Scope
 	}
-	if !sqlident.Valid(in.Database) {
-		return Database{}, fmt.Errorf("database name must be a plain identifier")
+	if in.Scope == nil && existing.Scope != nil {
+		in.Scope = existing.Scope
+		in.Database = existing.Database
+	}
+	if err := validateConnection(in); err != nil {
+		return Database{}, err
 	}
 	if in.HealthCheck == nil {
 		in.HealthCheck = existing.HealthCheck
 	} else if err := in.HealthCheck.Validate(); err != nil {
 		return Database{}, err
 	}
+	in.normalizeScope()
 	in.ID = existing.ID
 	in.CreatedAt = existing.CreatedAt
 	if in.Password == "" {
@@ -53,7 +60,7 @@ func (a *App) UpdateDatabase(ctx context.Context, id string, in Database) (Datab
 	if err := a.repo.Put(ctx, kindDatabase, in.ID, in); err != nil {
 		return Database{}, err
 	}
-	a.Audit(ctx, "database.update", fmt.Sprintf("%s (%s %s:%d/%s)", in.Name, in.Engine, in.Host, in.Port, in.Database))
+	a.Audit(ctx, "database.update", fmt.Sprintf("%s (%s %s:%d %s)", in.Name, in.Engine, in.Host, in.Port, strings.Join(in.SelectedDatabases(), ",")))
 	return in.Public(), nil
 }
 
@@ -124,7 +131,8 @@ func (a *App) UpdateConfig(ctx context.Context, id string, in BackupConfig) (Bac
 }
 
 func (a *App) validateConfig(ctx context.Context, in *BackupConfig) error {
-	if _, err := a.database(ctx, in.DatabaseID); err != nil {
+	db, err := a.database(ctx, in.DatabaseID)
+	if err != nil {
 		return err
 	}
 	if _, _, err := a.store(ctx, in.StorageID); err != nil {
@@ -136,13 +144,23 @@ func (a *App) validateConfig(ctx context.Context, in *BackupConfig) error {
 	if in.Method != "logical" && in.Method != "physical" {
 		return fmt.Errorf("method must be logical or physical")
 	}
-	if in.Method == "physical" {
-		db, err := a.database(ctx, in.DatabaseID)
-		if err != nil {
-			return err
+	// An empty list means every database of the connection, which is what a
+	// plan written before scopes existed keeps.
+	in.Databases = cleanNames(&Scope{Databases: in.Databases})
+	for _, name := range in.Databases {
+		if !sqlident.Valid(name) {
+			return fmt.Errorf("database name must be a plain identifier")
 		}
+		if engine.IsSystemDatabase(db.Engine, name) {
+			return fmt.Errorf("%s is a system database; dmsx never backs it up", name)
+		}
+	}
+	if in.Method == "physical" {
 		if db.Engine != engine.PostgreSQL {
 			return fmt.Errorf("physical backup is for PostgreSQL")
+		}
+		if len(in.Databases) > 1 {
+			return fmt.Errorf("a physical base backup covers the whole instance; name one database or none")
 		}
 		switch in.PhysicalMode {
 		case "", "full", "full_incr":

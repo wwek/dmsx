@@ -11,6 +11,10 @@ export type HealthCheckConfig = {
   failuresBeforeDown: number
 }
 
+export type Scope = {
+  databases: string[]
+}
+
 export type Database = {
   id: string
   name: string
@@ -19,6 +23,7 @@ export type Database = {
   port: number
   username: string
   database: string
+  scope?: Scope
   version?: string
   ssl?: boolean
   includeTriggers?: boolean
@@ -29,6 +34,20 @@ export type Database = {
     port?: number
     user?: string
   }
+}
+
+/** One database an instance reports, with the catalog's table and row estimate. */
+export type DiscoveredDatabase = {
+  name: string
+  tables?: number
+  rows?: number
+}
+
+/** The databases a login can reach, and the system databases it never may. */
+export type DatabaseDiscovery = {
+  engine: string
+  databases: DiscoveredDatabase[]
+  system: string[]
 }
 
 export type Storage = {
@@ -57,6 +76,8 @@ export type BackupConfig = {
   databaseId: string
   storageId: string
   method: string
+  /** Empty means every database of the connection. */
+  databases?: string[]
   enabled?: boolean
   encrypted?: boolean
   retry?: boolean
@@ -92,6 +113,27 @@ export type BackupConfig = {
   walEnabled?: boolean
 }
 
+export type SnapshotPosition = {
+  kind: string
+  file?: string
+  offset?: number
+  gtid?: string
+  lsn?: string
+  readAt?: string
+  error?: string
+}
+
+/** One stored object of a run and the database it holds. */
+export type RunObject = {
+  database: string
+  key: string
+  bytes?: number
+  sha256?: string
+  codec?: string
+  start?: SnapshotPosition
+  end?: SnapshotPosition
+}
+
 export type BackupRun = {
   id: string
   configId?: string
@@ -106,6 +148,8 @@ export type BackupRun = {
   encrypted?: boolean
   sha256?: string
   error?: string
+  objects?: RunObject[]
+  runManifestKey?: string
   physicalKind?: string
   startLsn?: string
   stopLsn?: string
@@ -123,6 +167,8 @@ export type RestoreRun = {
   databaseId?: string
   engine?: string
   database: string
+  /** The database inside the run that was restored. */
+  sourceDatabase?: string
   status: string
   error?: string
   report?: string

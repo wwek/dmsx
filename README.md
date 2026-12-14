@@ -22,6 +22,10 @@ By using it, you accept the full consequence of loss, corruption, and failed rec
 
 Send a full database to storage you choose. Run it on a schedule, drop older copies by a retention rule, and restore when you need the data back.
 
+A connection is one instance. On the connection page, "List databases" reads the databases that login can reach, and you tick the ones to back up, so one connection covers several databases instead of one connection per database. System databases (`information_schema`, `performance_schema`, `mysql`, `sys`; PostgreSQL's `template0` / `template1` / `postgres`; MongoDB's `admin` / `local` / `config`) are shown folded away as not selectable and are refused by the API as well.
+
+A run over several databases stores **one object per database plus one `manifest.json`**: every object downloads on its own and restores on its own into another database name, and the manifest records each database's object key, byte count, SHA-256 and the binlog position (or GTID; WAL LSN on PostgreSQL) read around that dump. A run over several databases is **not one cross-database snapshot**: each database is its own snapshot, so use a single-database plan when you need one point in time across them.
+
 The machine running dmsx does not keep a second full copy of the backup on its own disk.
 
 ### Archive old rows
@@ -42,7 +46,7 @@ Manage databases, storage, backups, archives, history lookup, and schema changes
 
 ## Start
 
-Start it one of the ways below, then open http://127.0.0.1:8080 . Set a password on the first visit, and sign in with it after that. Add a database and a storage destination, then create a backup, an archive, or a schema change.
+Start it one of the ways below, then open http://127.0.0.1:8080 . Set a password on the first visit, and sign in with it after that. Add a connection (one connection is one instance), list its databases and tick the ones to cover, then add a storage destination and create a backup, an archive, or a schema change.
 
 ### Download a binary
 
@@ -73,7 +77,7 @@ The image includes the usual database client tools. The page is published only o
 | --- | --- |
 | Databases | MySQL, MariaDB, PostgreSQL (logical and physical), MongoDB |
 | Storage | S3, Qiniu, a local directory, SFTP, FTP, Azure Blob, Google Drive, SMB, rclone |
-| Jobs | Scheduled backup, retention, restore, single-table archive, history lookup, online schema change |
+| Jobs | Scheduled backup, multi-database selection, retention, per-database restore, single-table archive, history lookup, online schema change |
 | Page | `127.0.0.1:8080` by default, override with `DMSX_ADDR` |
 | Data directory | `DMSX_DATA`. The binary defaults to `./data`. The container uses `/var/lib/dmsx` |
 | Metadata repo | SQLite file in the data directory (connections, plans, runs). Backup bytes are not stored there |
@@ -86,6 +90,8 @@ A binary install needs `mysqldump`, `mariadb-dump`, `pg_dump`, `pg_basebackup` a
 ### Backup
 
 Dump-tool stdout follows one pipe: `mysqldump` / `mariadb-dump` / `pg_dump` / `pg_basebackup` / `mongodump` → zstd for plain SQL → optional AES-GCM → storage. Encrypted files start with the header `DMSXBK01`.
+
+A run stores one object per database: a single-database run keeps the key `backups/<connectionID>/<stamp>_<runID>.sql.zst`, and a run over several databases puts each object under `backups/<connectionID>/<stamp>_<runID>/<database>.sql.zst` beside one `manifest.json`. Retention works on a run, so an expired run takes all of its objects and its manifest with it and leaves nothing behind. A run that fails halfway has the objects it already wrote removed, so a failed run is not a restore point. A physical PostgreSQL run stays one object.
 
 S3 and Qiniu keep a single 16 MiB part in flight, roll to the next object at 1000 parts, and write the manifest last. PostgreSQL physical backup is `pg_basebackup --pgdata=- --format=tar`, with an optional reconstructed `backup_manifest` sidecar for PG 17+ incremental chains and optional `pg_receivewal` segment upload. Passwords go into a mode `0600` client file, not onto the process arguments. SSH is a local port forward. A plan that has never run is due immediately.
 

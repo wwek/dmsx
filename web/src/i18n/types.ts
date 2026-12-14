@@ -108,6 +108,25 @@ export type Messages = {
     add: string
     pick: string
     testOk: string
+    defaultDatabase: string
+    defaultDatabaseHint: string
+    scopeTitle: string
+    scopeHint: string
+    listDatabases: string
+    refreshDatabases: string
+    selectAll: string
+    invert: string
+    filterDatabases: string
+    saveScope: string
+    scopeEmpty: string
+    scopeEmptyList: string
+    discovered: string
+    systemDatabases: string
+    systemHint: string
+    notSelectable: string
+    tablesCount: string
+    rowsEstimate: string
+    moreDatabases: string
     tabs: {
     connection: string
     backup: string
@@ -161,6 +180,12 @@ export type Messages = {
     createTitle: string
     editTitle: string
     method: string
+    databases: string
+    databasesHint: string
+    databasesEmpty: string
+    size: string
+    manifest: string
+    sourceDatabase: string
     methodLogical: string
     methodPhysical: string
     physicalPgOnly: string

@@ -63,6 +63,13 @@ func registerAPI(r gin.IRoutes, application *app.App) {
 	r.POST("/api/databases/:id/test", func(c *gin.Context) {
 		respondOK(c, application.TestDatabase(c.Request.Context(), c.Param("id")))
 	})
+	// discover lists the databases the stored login can reach. The install's
+	// system databases come back on a separate list the console never offers
+	// for selection.
+	r.POST("/api/databases/:id/discover", func(c *gin.Context) {
+		found, err := application.DiscoverDatabases(c.Request.Context(), c.Param("id"))
+		respond(c, found, err)
+	})
 	r.POST("/api/databases/:id/backup-user", func(c *gin.Context) {
 		var in struct {
 			Replication bool `json:"replication"`
@@ -221,14 +228,28 @@ func registerAPI(r gin.IRoutes, application *app.App) {
 		}
 		c.JSON(http.StatusAccepted, row)
 	})
+	// download reads one object of a run. A run with several databases needs
+	// the database named in the query.
 	r.GET("/api/backups/runs/:id/download", func(c *gin.Context) {
-		body, name, err := application.OpenRun(c.Request.Context(), c.Param("id"))
+		body, name, err := application.OpenRunDatabase(c.Request.Context(), c.Param("id"), c.Query("database"))
 		if err != nil {
 			writeError(c, err)
 			return
 		}
 		defer body.Close()
 		c.Header("Content-Type", "application/octet-stream")
+		c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=%q", name))
+		_, _ = io.Copy(c.Writer, body)
+	})
+	// manifest is the list of objects of a run with several databases.
+	r.GET("/api/backups/runs/:id/manifest", func(c *gin.Context) {
+		body, name, err := application.OpenManifest(c.Request.Context(), c.Param("id"))
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		defer body.Close()
+		c.Header("Content-Type", "application/json; charset=utf-8")
 		c.Header("Content-Disposition", fmt.Sprintf("attachment; filename=%q", name))
 		_, _ = io.Copy(c.Writer, body)
 	})

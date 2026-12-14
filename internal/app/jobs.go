@@ -1,6 +1,7 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -21,6 +22,10 @@ import (
 	"dmsx/internal/sqlident"
 	"dmsx/internal/storage"
 )
+
+// runManifestName is the object under a multi-database run's prefix that names
+// every database of the run.
+const runManifestName = "manifest.json"
 
 func (a *App) CreateConfig(ctx context.Context, in BackupConfig) (BackupConfig, error) {
 	if err := a.validateConfig(ctx, &in); err != nil {
@@ -135,18 +140,19 @@ func (a *App) executeBackup(ctx context.Context, cfg BackupConfig, run BackupRun
 		run.Status = "success"
 		run.Error = ""
 		cfg.FailCount = 0
+	}
+	cfg.LastRunAt = &now
+	// The finished run is written before retention reads the runs, so this run
+	// counts as one of the copies that stay. Otherwise a count of two would
+	// keep two earlier runs and this one as well.
+	_ = a.repo.Put(context.WithoutCancel(ctx), kindRun, run.ID, run)
+	_ = a.repo.Put(context.WithoutCancel(ctx), kindConfig, cfg.ID, cfg)
+	if err == nil {
 		a.applyRetention(ctx, cfg)
 		if cfg.Method == "physical" && cfg.WalEnabled {
 			a.ensureWalStreamer(cfg)
 		}
 	}
-	cfg.LastRunAt = &now
-	var still BackupRun
-	if err := a.repo.Get(context.WithoutCancel(ctx), kindRun, run.ID, &still); err != nil {
-		return
-	}
-	_ = a.repo.Put(context.WithoutCancel(ctx), kindRun, run.ID, run)
-	_ = a.repo.Put(context.WithoutCancel(ctx), kindConfig, cfg.ID, cfg)
 	if !cancelled {
 		a.notifyBackup(context.WithoutCancel(ctx), cfg, run)
 	}
@@ -158,11 +164,19 @@ func (a *App) notifyBackup(ctx context.Context, cfg BackupConfig, run BackupRun)
 	if run.FinishedAt != nil {
 		took = run.FinishedAt.Sub(run.StartedAt).Round(time.Second).String()
 	}
+	scope := ""
+	if len(run.Objects) > 1 {
+		var names []string
+		for _, obj := range run.Objects {
+			names = append(names, obj.Database)
+		}
+		scope = fmt.Sprintf("\n库：%d 个（%s），每库各一份快照", len(names), strings.Join(names, ", "))
+	}
 	if run.Status == "success" {
 		a.notify(cfg.DatabaseID, notify.Message{
 			Event:   notify.EventBackupSuccess,
 			Heading: "备份成功：" + name,
-			Text:    fmt.Sprintf("计划：%s\n大小：%s\n用时：%s\n文件：%s", cfg.Name, formatBytes(run.Bytes), took, run.FileName),
+			Text:    fmt.Sprintf("计划：%s%s\n大小：%s\n用时：%s\n文件：%s", cfg.Name, scope, formatBytes(run.Bytes), took, run.FileName),
 		})
 		return
 	}
@@ -171,6 +185,22 @@ func (a *App) notifyBackup(ctx context.Context, cfg BackupConfig, run BackupRun)
 		text += fmt.Sprintf("\n稍后重试（已失败 %d 次，上限 %d 次）", cfg.FailCount, cfg.MaxFailedTries)
 	}
 	a.notify(cfg.DatabaseID, notify.Message{Event: notify.EventBackupFailed, Heading: "备份失败：" + name, Text: text})
+}
+
+// backupTargets is the database list one run covers. A physical base backup is
+// the whole instance in one stream, so it always covers the default database.
+func backupTargets(cfg BackupConfig, db Database) ([]string, error) {
+	if cfg.Method == "physical" {
+		return []string{db.Database}, nil
+	}
+	names := cleanNames(&Scope{Databases: cfg.Databases})
+	if len(names) == 0 {
+		names = db.SelectedDatabases()
+	}
+	if len(names) == 0 {
+		return nil, fmt.Errorf("the connection has no database to back up")
+	}
+	return names, nil
 }
 
 func (a *App) backupOnce(ctx context.Context, cfg *BackupConfig, run *BackupRun) error {
@@ -202,31 +232,135 @@ func (a *App) backupOnce(ctx context.Context, cfg *BackupConfig, run *BackupRun)
 		}
 		_ = a.repo.Put(context.WithoutCancel(ctx), kindRun, run.ID, run)
 	}
+	targets, err := backupTargets(*cfg, db)
+	if err != nil {
+		return err
+	}
 	fileID, err := uuid.Parse(run.ID)
 	if err != nil {
 		return err
 	}
+	// One database keeps the object key a single-database run always wrote. A
+	// run with several databases puts each object under one prefix of its own,
+	// so the objects of a run stay together and the manifest can name them.
+	prefix := fmt.Sprintf("backups/%s/%s_%s", db.ID, run.StartedAt.UTC().Format("20060102T150405Z"), run.ID)
 	ext := engineExtension(src)
 	if cfg.Encrypted {
 		ext += ".enc"
 	}
-	run.FileName = fmt.Sprintf("backups/%s/%s_%s%s", db.ID, run.StartedAt.UTC().Format("20060102T150405Z"), run.ID, ext)
-	result, err := backup.Run(ctx, src, cfg.Encrypted, a.master, fileID, store, run.FileName, cfg.MaxBackupSizeMB<<20, func(n int64) {
-		run.Bytes = n
-		_ = a.repo.Put(context.WithoutCancel(ctx), kindRun, run.ID, run)
-	})
-	if err != nil {
-		return err
+	multi := len(targets) > 1
+	run.Objects = nil
+	run.Bytes = 0
+	written := int64(0)
+	var writtenKeys []string
+	var first *backup.Result
+	for _, name := range targets {
+		one := src
+		if multi {
+			one.Database = name
+		}
+		key := prefix + ext
+		if multi {
+			key = prefix + "/" + name + ext
+		}
+		// The two readings bracket this database's dump. A login that may back
+		// up but may not read the binary log records the error and the backup
+		// still runs.
+		start := engine.ReadSnapshotPosition(ctx, one)
+		result, dumpErr := backup.Run(ctx, one, cfg.Encrypted, a.master, fileID, store, key, cfg.MaxBackupSizeMB<<20, func(n int64) {
+			run.Bytes = written + n
+			_ = a.repo.Put(context.WithoutCancel(ctx), kindRun, run.ID, *run)
+		})
+		if dumpErr != nil {
+			// A run that stops halfway is not a restore point, and retention
+			// does not walk failed runs, so its objects are removed here.
+			_ = a.deleteObjects(context.WithoutCancel(ctx), cfg.StorageID, writtenKeys...)
+			run.Objects = nil
+			run.Bytes = written
+			return dumpErr
+		}
+		end := engine.ReadSnapshotPosition(ctx, one)
+		run.Objects = append(run.Objects, RunObject{
+			Database: one.Database,
+			Key:      key,
+			Bytes:    result.Bytes,
+			SHA256:   result.SHA256,
+			Codec:    result.Format.Name,
+			Start:    &start,
+			End:      &end,
+		})
+		writtenKeys = append(writtenKeys, key)
+		written += result.Bytes
+		run.Bytes = written
+		if first == nil {
+			copied := result
+			first = &copied
+		}
 	}
-	run.Bytes = result.Bytes
-	run.SHA256 = result.SHA256
-	run.Codec = result.Format.Name
+	if first == nil || len(run.Objects) == 0 {
+		return fmt.Errorf("the run stored no object")
+	}
+	// The legacy single-object fields name the first object, which is the only
+	// object when the scope holds one database.
+	run.FileName = run.Objects[0].Key
+	run.SHA256 = run.Objects[0].SHA256
+	run.Codec = run.Objects[0].Codec
 	if cfg.Method == "physical" {
-		if err := a.savePhysicalResult(ctx, *cfg, run, result, store); err != nil {
+		if err := a.savePhysicalResult(ctx, *cfg, run, *first, store); err != nil {
+			return err
+		}
+	}
+	if multi {
+		if err := a.saveRunManifest(ctx, *cfg, db, run, store, prefix); err != nil {
+			_ = a.deleteObjects(context.WithoutCancel(ctx), cfg.StorageID, writtenKeys...)
 			return err
 		}
 	}
 	return nil
+}
+
+// saveRunManifest stores the one object that names every database of a run.
+func (a *App) saveRunManifest(ctx context.Context, cfg BackupConfig, db Database, run *BackupRun, store storage.Store, prefix string) error {
+	body, err := json.MarshalIndent(buildRunManifest(cfg, db, *run), "", "  ")
+	if err != nil {
+		return err
+	}
+	key := prefix + "/" + runManifestName
+	if err := store.Put(ctx, key, bytes.NewReader(append(body, '\n'))); err != nil {
+		return fmt.Errorf("save the run manifest: %w", err)
+	}
+	run.RunManifestKey = key
+	_ = a.repo.Put(context.WithoutCancel(ctx), kindRun, run.ID, *run)
+	return nil
+}
+
+// buildRunManifest is the restore point of a run with several databases. Each
+// database is its own snapshot, so the manifest says so instead of implying one
+// instant across the instance.
+func buildRunManifest(cfg BackupConfig, db Database, run BackupRun) RunManifest {
+	manifest := RunManifest{
+		RunID:       run.ID,
+		ConfigID:    cfg.ID,
+		DatabaseID:  cfg.DatabaseID,
+		Instance:    db.Name,
+		Engine:      db.Engine,
+		Encrypted:   cfg.Encrypted,
+		StartedAt:   run.StartedAt,
+		FinishedAt:  run.FinishedAt,
+		Consistency: "each database is its own snapshot; the databases of this run were not read at one instant",
+	}
+	for _, obj := range run.Objects {
+		manifest.Databases = append(manifest.Databases, ManifestDatabase{
+			Database: obj.Database,
+			Key:      obj.Key,
+			Bytes:    obj.Bytes,
+			SHA256:   obj.SHA256,
+			Codec:    obj.Codec,
+			Start:    obj.Start,
+			End:      obj.End,
+		})
+	}
+	return manifest
 }
 
 func engineExtension(src engine.Source) string {
@@ -282,7 +416,10 @@ func (a *App) applyRetention(ctx context.Context, cfg BackupConfig) {
 	}
 	for id := range expired {
 		run := byID[id.String()]
-		if err := a.deleteObjects(ctx, run.StorageID, run.FileName, run.ManifestKey); err != nil {
+		// A run owns one object per database plus its manifest. Retention works
+		// on the run, so every object of an expired run goes with it and no
+		// object is left behind.
+		if err := a.deleteObjects(ctx, run.StorageID, runKeys(run)...); err != nil {
 			// The object stays in the storage, so the run stays in the repo.
 			// The error is kept on the run and the deletion is tried again
 			// with the next pass.
@@ -294,15 +431,34 @@ func (a *App) applyRetention(ctx context.Context, cfg BackupConfig) {
 	}
 }
 
+// runKeys is every stored object a run owns: the objects of each database, the
+// manifest that names them, and the sidecars of a physical chain.
+func runKeys(run BackupRun) []string {
+	candidates := []string{run.FileName, run.ManifestKey, run.RunManifestKey}
+	for _, obj := range run.Objects {
+		candidates = append(candidates, obj.Key)
+	}
+	var keys []string
+	for _, key := range candidates {
+		if key != "" {
+			keys = append(keys, key)
+		}
+	}
+	return keys
+}
+
 // deleteObjects removes the given keys from a storage. A key that is not in
 // the storage is not an error. The caller keeps the metadata row when the
 // call fails, so the deletion can be tried again later.
 func (a *App) deleteObjects(ctx context.Context, storageID string, keys ...string) error {
 	var wanted []string
+	seen := map[string]bool{}
 	for _, key := range keys {
-		if key != "" {
-			wanted = append(wanted, key)
+		if key == "" || seen[key] {
+			continue
 		}
+		seen[key] = true
+		wanted = append(wanted, key)
 	}
 	if len(wanted) == 0 {
 		return nil
@@ -322,7 +478,38 @@ func (a *App) deleteObjects(ctx context.Context, storageID string, keys ...strin
 	return nil
 }
 
+// OpenRun reads the first object of a run. That is the whole run when its
+// scope held one database.
 func (a *App) OpenRun(ctx context.Context, id string) (io.ReadCloser, string, error) {
+	return a.openRunObject(ctx, id, "")
+}
+
+// OpenRunDatabase reads the object that holds one database of a run.
+func (a *App) OpenRunDatabase(ctx context.Context, id, database string) (io.ReadCloser, string, error) {
+	return a.openRunObject(ctx, id, database)
+}
+
+// OpenManifest reads the manifest of a run with several databases.
+func (a *App) OpenManifest(ctx context.Context, id string) (io.ReadCloser, string, error) {
+	var run BackupRun
+	if err := a.repo.Get(ctx, kindRun, id, &run); err != nil {
+		return nil, "", err
+	}
+	if run.RunManifestKey == "" {
+		return nil, "", fmt.Errorf("run %s holds one database and has no manifest", id)
+	}
+	store, _, err := a.store(ctx, run.StorageID)
+	if err != nil {
+		return nil, "", err
+	}
+	body, err := store.Open(ctx, run.RunManifestKey)
+	if err != nil {
+		return nil, "", err
+	}
+	return body, filepath.Base(run.RunManifestKey), nil
+}
+
+func (a *App) openRunObject(ctx context.Context, id, database string) (io.ReadCloser, string, error) {
 	var run BackupRun
 	if err := a.repo.Get(ctx, kindRun, id, &run); err != nil {
 		return nil, "", err
@@ -330,15 +517,19 @@ func (a *App) OpenRun(ctx context.Context, id string) (io.ReadCloser, string, er
 	if run.Status != "success" {
 		return nil, "", fmt.Errorf("run is %s", run.Status)
 	}
+	key, codec, err := storedObject(run, database)
+	if err != nil {
+		return nil, "", err
+	}
 	store, _, err := a.store(ctx, run.StorageID)
 	if err != nil {
 		return nil, "", err
 	}
-	body, err := store.Open(ctx, run.FileName)
+	body, err := store.Open(ctx, key)
 	if err != nil {
 		return nil, "", err
 	}
-	format := engine.Format{Name: run.Codec, CompressInPipeline: run.Codec == "mysql-sql" || run.Codec == "mariadb-sql"}
+	format := engine.Format{Name: codec, CompressInPipeline: codec == "mysql-sql" || codec == "mariadb-sql"}
 	plain, err := backup.OpenStored(a.master, format, run.Encrypted, body)
 	if err != nil {
 		body.Close()
@@ -347,7 +538,56 @@ func (a *App) OpenRun(ctx context.Context, id string) (io.ReadCloser, string, er
 	return struct {
 		io.Reader
 		io.Closer
-	}{Reader: plain, Closer: body}, filepath.Base(run.FileName), nil
+	}{Reader: plain, Closer: body}, filepath.Base(key), nil
+}
+
+// storedObject picks the object of a run and the database it holds. A record
+// written before scopes existed holds one object in FileName and no Objects
+// list; a new run holds one entry per database.
+func storedObject(run BackupRun, database string) (key, codec string, err error) {
+	source, err := restoreSource(run, database)
+	if err != nil {
+		return "", "", err
+	}
+	if source == "" {
+		return run.FileName, run.Codec, nil
+	}
+	for _, obj := range run.Objects {
+		if obj.Database == source {
+			return obj.Key, obj.Codec, nil
+		}
+	}
+	return "", "", fmt.Errorf("database %s is not in this run", source)
+}
+
+// restoreSource is the database inside the run a restore reads. A run with
+// several databases needs the operator to name one; a run with one database
+// does not.
+func restoreSource(run BackupRun, wanted string) (string, error) {
+	if len(run.Objects) == 0 {
+		// Written before scopes existed: one object, named by FileName.
+		return "", nil
+	}
+	if len(run.Objects) == 1 {
+		only := run.Objects[0].Database
+		if wanted != "" && wanted != only {
+			return "", fmt.Errorf("this run holds only %s", only)
+		}
+		return only, nil
+	}
+	if wanted == "" {
+		var names []string
+		for _, obj := range run.Objects {
+			names = append(names, obj.Database)
+		}
+		return "", fmt.Errorf("this run holds %d databases (%s); choose one to restore", len(run.Objects), strings.Join(names, ", "))
+	}
+	for _, obj := range run.Objects {
+		if obj.Database == wanted {
+			return wanted, nil
+		}
+	}
+	return "", fmt.Errorf("database %s is not in this run", wanted)
 }
 
 func (a *App) StartArchive(ctx context.Context, in ArchiveJob) (ArchiveJob, error) {
@@ -877,7 +1117,7 @@ func (a *App) DeleteRun(ctx context.Context, id string) error {
 	if run.Status == "running" {
 		return fmt.Errorf("backup is running")
 	}
-	if err := a.deleteObjects(ctx, run.StorageID, run.FileName, run.ManifestKey); err != nil {
+	if err := a.deleteObjects(ctx, run.StorageID, runKeys(run)...); err != nil {
 		// The object stays in the storage, so the run stays in the repo.
 		return fmt.Errorf("the stored object was not deleted: %w", err)
 	}
@@ -914,20 +1154,32 @@ func (a *App) StartRestore(ctx context.Context, backupID string, target RestoreT
 	if target.Host == "" || target.Port == 0 || target.Username == "" || target.Database == "" {
 		return RestoreRun{}, fmt.Errorf("restore target needs host, port, username and database")
 	}
+	source, err := restoreSource(run, target.SourceDatabase)
+	if err != nil {
+		return RestoreRun{}, err
+	}
+	if source != "" && source == target.Database {
+		return RestoreRun{}, fmt.Errorf("restore target %s would be the source database; give the restored copy another name", target.Database)
+	}
 	clampRestoreParallel(run.Codec, &target)
 	job := RestoreRun{
-		ID:         uuid.NewString(),
-		BackupID:   run.ID,
-		DatabaseID: run.DatabaseID,
-		Engine:     engineName,
-		Database:   target.Database,
-		Status:     "running",
-		StartedAt:  time.Now().UTC(),
+		ID:             uuid.NewString(),
+		BackupID:       run.ID,
+		DatabaseID:     run.DatabaseID,
+		Engine:         engineName,
+		Database:       target.Database,
+		SourceDatabase: source,
+		Status:         "running",
+		StartedAt:      time.Now().UTC(),
 	}
 	if err := a.repo.Put(ctx, kindRestore, job.ID, job); err != nil {
 		return RestoreRun{}, err
 	}
-	a.Audit(ctx, "restore.start", fmt.Sprintf("%s → %s:%d/%s", run.FileName, target.Host, target.Port, target.Database))
+	detail := fmt.Sprintf("%s → %s:%d/%s", run.FileName, target.Host, target.Port, target.Database)
+	if source != "" && source != run.FileName {
+		detail = fmt.Sprintf("%s (%s) → %s:%d/%s", run.FileName, source, target.Host, target.Port, target.Database)
+	}
+	a.Audit(ctx, "restore.start", detail)
 	jobCtx, cancel := context.WithCancel(a.root)
 	a.track(job.ID, cancel)
 	go a.executeRestore(jobCtx, run, job, target)
@@ -936,7 +1188,7 @@ func (a *App) StartRestore(ctx context.Context, backupID string, target RestoreT
 
 func (a *App) executeRestore(ctx context.Context, run BackupRun, job RestoreRun, target RestoreTarget) {
 	defer a.untrack(job.ID)
-	report, err := a.restoreOnce(ctx, run, target)
+	report, err := a.restoreOnce(ctx, run, job.SourceDatabase, target)
 	now := time.Now().UTC()
 	job.FinishedAt = &now
 	job.Report = report
@@ -967,8 +1219,8 @@ func (a *App) executeRestore(ctx context.Context, run BackupRun, job RestoreRun,
 	a.notify(run.DatabaseID, notify.Message{Event: notify.EventRestoreFailed, Heading: "恢复失败：" + name, Text: text + "\n错误：" + clipText(job.Error, 1500)})
 }
 
-func (a *App) restoreOnce(ctx context.Context, run BackupRun, target RestoreTarget) (string, error) {
-	body, _, err := a.OpenRun(ctx, run.ID)
+func (a *App) restoreOnce(ctx context.Context, run BackupRun, source string, target RestoreTarget) (string, error) {
+	body, _, err := a.openRunObject(ctx, run.ID, source)
 	if err != nil {
 		return "", err
 	}

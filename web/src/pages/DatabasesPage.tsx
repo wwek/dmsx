@@ -7,6 +7,7 @@ import type {
   BackupConfig,
   BackupRun,
   Database,
+  DatabaseDiscovery,
   DdlRun,
   HealthCheck,
   RestoreRun,
@@ -60,12 +61,56 @@ export function DatabasesPage({
   const [notice, setNotice] = useState<{ ok: boolean; text: string } | null>(null)
   const edit = databases.find((row) => row.id === selectedId) || null
   const [engine, setEngine] = useState(edit?.engine || 'mysql')
+  // The scope panel keeps its own copy of the selection, so a tick does not
+  // change the connection until the operator saves it.
+  const [discovery, setDiscovery] = useState<DatabaseDiscovery | null>(null)
+  const [selectedDbs, setSelectedDbs] = useState<string[]>([])
+  const [dbFilter, setDbFilter] = useState('')
   useEffect(() => {
     setEngine(edit?.engine || 'mysql')
     setNotice(null)
+    setDiscovery(null)
+    setDbFilter('')
+    setSelectedDbs(edit?.scope?.databases?.length ? edit.scope.databases : edit?.database ? [edit.database] : [])
   }, [edit?.id, edit?.engine])
   const mysqlFamily = engine === 'mysql' || engine === 'mariadb'
   const lastFail = (id: string) => (healthOf(id).attempts || []).find((a) => a.error)?.error || ''
+  const scopeNames = Array.from(
+    new Set([...(discovery?.databases || []).map((row) => row.name), ...selectedDbs]),
+  ).sort()
+  const scopeStats = new Map((discovery?.databases || []).map((row) => [row.name, row]))
+  const visibleScope = scopeNames.filter(
+    (name) => !dbFilter.trim() || name.toLowerCase().includes(dbFilter.trim().toLowerCase()),
+  )
+
+  async function discoverDatabases(id: string) {
+    setNotice(null)
+    try {
+      const found = await api<DatabaseDiscovery>(`/api/databases/${id}/discover`, { method: 'POST' })
+      setDiscovery(found)
+      setNotice({ ok: true, text: format(t.databases.discovered, { n: found.databases.length }) })
+    } catch (err) {
+      setNotice({ ok: false, text: err instanceof Error ? err.message : String(err) })
+    }
+  }
+
+  async function saveScope(database: Database) {
+    setNotice(null)
+    if (!selectedDbs.length) {
+      setNotice({ ok: false, text: t.databases.scopeEmpty })
+      return
+    }
+    try {
+      await api(`/api/databases/${database.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({ ...database, password: '', scope: { databases: selectedDbs } }),
+      })
+      await refresh()
+      setNotice({ ok: true, text: t.common.saved })
+    } catch (err) {
+      setNotice({ ok: false, text: err instanceof Error ? err.message : String(err) })
+    }
+  }
 
 
   async function onSubmit(event: FormEvent<HTMLFormElement>) {
@@ -149,8 +194,9 @@ export function DatabasesPage({
                   <span className="tag">{row.engine}</span>
                 </span>
                 <span className="muted">
-                  {row.username}@{row.host}:{row.port}/{row.database}
+                  {row.username}@{row.host}:{row.port}
                 </span>
+                <span className="muted">{scopeSummary(row, t.databases.moreDatabases)}</span>
                 <HealthBadge status={health.status} attempts={health.attempts} />
               </button>
             </article>
@@ -209,9 +255,10 @@ export function DatabasesPage({
           <input name="password" type="password" placeholder={edit ? t.common.emptyPasswordKeep : ''} />
         </label>
         <label>
-          {t.common.database}
+          {t.databases.defaultDatabase}
           <input name="database" required defaultValue={edit?.database || ''} />
         </label>
+        <p className="muted">{t.databases.defaultDatabaseHint}</p>
         <label>
           {t.databases.version}
           <input name="version" defaultValue={edit?.version || ''} />
@@ -294,6 +341,74 @@ export function DatabasesPage({
         </div>
       </form>
         ) : null}
+      {edit && !creating && tab === 'connection' ? (
+        <fieldset>
+          <legend>{t.databases.scopeTitle}</legend>
+          <p className="muted">{t.databases.scopeHint}</p>
+          <div className="actions">
+            <button className="ghost" type="button" onClick={() => discoverDatabases(edit.id)}>
+              {discovery ? t.databases.refreshDatabases : t.databases.listDatabases}
+            </button>
+            <button className="ghost" type="button" onClick={() => setSelectedDbs(scopeNames)}>
+              {t.databases.selectAll}
+            </button>
+            <button
+              className="ghost"
+              type="button"
+              onClick={() => setSelectedDbs(scopeNames.filter((name) => !selectedDbs.includes(name)))}
+            >
+              {t.databases.invert}
+            </button>
+            <button className="primary" type="button" onClick={() => saveScope(edit)}>
+              {t.databases.saveScope}
+            </button>
+          </div>
+          <input
+            value={dbFilter}
+            onChange={(event) => setDbFilter(event.target.value)}
+            placeholder={t.databases.filterDatabases}
+          />
+          {visibleScope.length ? (
+            visibleScope.map((name) => {
+              const stat = scopeStats.get(name)
+              return (
+                <label key={name} className="check">
+                  <input
+                    type="checkbox"
+                    checked={selectedDbs.includes(name)}
+                    onChange={(event) =>
+                      setSelectedDbs((current) =>
+                        event.target.checked ? [...current, name] : current.filter((item) => item !== name),
+                      )
+                    }
+                  />
+                  <span>
+                    {name}
+                    {stat?.tables !== undefined ? ` · ${format(t.databases.tablesCount, { n: stat.tables })}` : ''}
+                    {stat?.rows ? ` · ${format(t.databases.rowsEstimate, { n: stat.rows })}` : ''}
+                  </span>
+                </label>
+              )
+            })
+          ) : (
+            <p className="muted">{t.databases.scopeEmptyList}</p>
+          )}
+          {discovery?.system?.length ? (
+            <details>
+              <summary>{format(t.databases.systemDatabases, { n: discovery.system.length })}</summary>
+              <p className="muted">{t.databases.systemHint}</p>
+              {discovery.system.map((name) => (
+                <label key={name} className="check">
+                  <input type="checkbox" disabled />
+                  <span>
+                    {name} · {t.databases.notSelectable}
+                  </span>
+                </label>
+              ))}
+            </details>
+          ) : null}
+        </fieldset>
+      ) : null}
       {edit && !creating && tab === 'connection' ? (
         <form
           style={{ marginTop: 16 }}
@@ -445,4 +560,13 @@ export function DatabasesPage({
       </div>
     </div>
   )
+}
+
+// scopeSummary is the database line of a card: the first few names of the
+// connection scope and how many are left.
+function scopeSummary(row: Database, more: string) {
+  const names = row.scope?.databases?.length ? row.scope.databases : row.database ? [row.database] : []
+  if (!names.length) return ''
+  const head = names.slice(0, 3).join(', ')
+  return names.length > 3 ? `${head} ${more.replace('{n}', String(names.length - 3))}` : head
 }

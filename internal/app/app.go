@@ -120,12 +120,10 @@ func (a *App) CreateDatabase(ctx context.Context, in Database) (Database, error)
 	if err := checkEngine(in.Engine); err != nil {
 		return Database{}, err
 	}
-	if in.Name == "" || in.Host == "" || in.Username == "" || in.Database == "" || in.Port <= 0 {
-		return Database{}, fmt.Errorf("name, host, port, username and database are required")
+	if err := validateConnection(in); err != nil {
+		return Database{}, err
 	}
-	if !sqlident.Valid(in.Database) {
-		return Database{}, fmt.Errorf("database name must be a plain identifier")
-	}
+	in.normalizeScope()
 	in.ID = uuid.NewString()
 	in.CreatedAt = time.Now().UTC()
 	in.HasPassword = in.Password != ""
@@ -140,8 +138,30 @@ func (a *App) CreateDatabase(ctx context.Context, in Database) (Database, error)
 	if err := a.repo.Put(ctx, kindDatabase, in.ID, in); err != nil {
 		return Database{}, err
 	}
-	a.Audit(ctx, "database.create", fmt.Sprintf("%s (%s %s:%d/%s)", in.Name, in.Engine, in.Host, in.Port, in.Database))
+	a.Audit(ctx, "database.create", fmt.Sprintf("%s (%s %s:%d %s)", in.Name, in.Engine, in.Host, in.Port, strings.Join(in.SelectedDatabases(), ",")))
 	return in.Public(), nil
+}
+
+// validateConnection checks the instance fields and every database in scope.
+// A system database is refused here, not just hidden in the console, so an
+// API call cannot put one into a plan.
+func validateConnection(in Database) error {
+	if in.Name == "" || in.Host == "" || in.Username == "" || in.Port <= 0 {
+		return fmt.Errorf("name, host, port and username are required")
+	}
+	names := in.SelectedDatabases()
+	if len(names) == 0 {
+		return fmt.Errorf("at least one database is required")
+	}
+	for _, name := range names {
+		if !sqlident.Valid(name) {
+			return fmt.Errorf("database name must be a plain identifier")
+		}
+		if engine.IsSystemDatabase(in.Engine, name) {
+			return fmt.Errorf("%s is a system database; dmsx never backs it up", name)
+		}
+	}
+	return nil
 }
 
 // CreateBackupUser creates a login on the server that can back up and cannot
@@ -201,6 +221,7 @@ func (a *App) ListDatabases(ctx context.Context) ([]Database, error) {
 		rows = []Database{}
 	}
 	for i := range rows {
+		rows[i].normalizeScope()
 		rows[i] = rows[i].Public()
 	}
 	return rows, nil
@@ -299,6 +320,25 @@ func (a *App) TestDatabase(ctx context.Context, id string) error {
 	}
 	defer release()
 	return engine.Ping(ctx, src)
+}
+
+// DiscoverDatabases reads the databases the stored login can reach. The list
+// is what the server grants that login, so a limited account lists only its
+// own databases. System databases come back on a separate list that the
+// console shows but never offers for selection.
+func (a *App) DiscoverDatabases(ctx context.Context, id string) (engine.Discovery, error) {
+	db, err := a.database(ctx, id)
+	if err != nil {
+		return engine.Discovery{}, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	defer cancel()
+	src, release, err := a.source(ctx, db, false)
+	if err != nil {
+		return engine.Discovery{}, err
+	}
+	defer release()
+	return engine.ListDatabases(ctx, src)
 }
 
 func (a *App) CreateStorage(ctx context.Context, in Storage) (Storage, error) {
@@ -406,6 +446,7 @@ func (a *App) database(ctx context.Context, id string) (Database, error) {
 	if err := a.openDatabase(&row); err != nil {
 		return Database{}, err
 	}
+	row.normalizeScope()
 	return row, nil
 }
 

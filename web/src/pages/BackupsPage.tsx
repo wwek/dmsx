@@ -37,6 +37,15 @@ export function BackupsPage({
   const gfs = edit?.retention?.gfs || { hours: 24, days: 7, weeks: 4, months: 6, years: 1 }
   const [method, setMethod] = useState(edit?.method || 'logical')
   const [restoreCodec, setRestoreCodec] = useState('')
+  const [restoreRunId, setRestoreRunId] = useState('')
+  // The plan's own scope. Empty on the backend means every database of the
+  // connection, which is what an unticked list means here too.
+  const scopeDbs = database.scope?.databases?.length
+    ? database.scope.databases
+    : database.database
+      ? [database.database]
+      : []
+  const [planScope, setPlanScope] = useState<string[]>(edit?.databases?.length ? edit.databases : scopeDbs)
   const configName = (id?: string) => configs.find((c) => c.id === id)?.name || id || ''
   const logicalRestores = runs.filter(
     (r) =>
@@ -44,9 +53,22 @@ export function BackupsPage({
       !!r.codec &&
       ['mysql-sql', 'mariadb-sql', 'pg-custom', 'mongo-archive'].includes(r.codec),
   )
+  const restoreRun = logicalRestores.find((row) => row.id === restoreRunId) || null
+  useEffect(() => {
+    if (!logicalRestores.some((row) => row.id === restoreRunId)) {
+      setRestoreRunId(logicalRestores[0]?.id || '')
+    }
+    // runs is derived from the props each render; key on the run ids.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [runs, restoreRunId])
   useEffect(() => {
     setEdit(null)
   }, [database.id])
+  useEffect(() => {
+    setPlanScope(edit?.databases?.length ? edit.databases : scopeDbs)
+    // planScope follows the plan being edited, not every render of the scope.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [edit?.id])
   useEffect(() => {
     if (!logicalRestores.some((r) => r.codec === restoreCodec)) {
       setRestoreCodec(logicalRestores[0]?.codec || '')
@@ -68,6 +90,10 @@ export function BackupsPage({
 
   async function onSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
+    if (!planScope.length) {
+      alert(t.backups.databasesEmpty)
+      return
+    }
     const form = event.currentTarget
     const data = Object.fromEntries(new FormData(form).entries()) as Record<string, string>
     const schedule: Record<string, unknown> = { type: data.scheduleType }
@@ -80,6 +106,9 @@ export function BackupsPage({
       databaseId: data.databaseId,
       storageId: data.storageId,
       method: data.method,
+      // Every database ticked is the same as inheriting the connection scope,
+      // so a plan follows a connection that later gains a database.
+      databases: planScope.length === scopeDbs.length ? [] : planScope,
       physicalMode: data.method === 'physical' ? data.physicalMode || 'full' : '',
       physicalCodec: data.method === 'physical' ? data.physicalCodec || '' : '',
       walEnabled:
@@ -148,6 +177,24 @@ export function BackupsPage({
             ))}
           </select>
         </label>
+        <fieldset>
+          <legend>{t.backups.databases}</legend>
+          <p className="muted">{t.backups.databasesHint}</p>
+          {scopeDbs.map((name) => (
+            <label key={name} className="check">
+              <input
+                type="checkbox"
+                checked={planScope.includes(name)}
+                onChange={(event) =>
+                  setPlanScope((current) =>
+                    event.target.checked ? [...current, name] : current.filter((item) => item !== name),
+                  )
+                }
+              />
+              <span>{name}</span>
+            </label>
+          ))}
+        </fieldset>
         <label>
           {t.backups.method}
           <select
@@ -422,6 +469,45 @@ export function BackupsPage({
                   {t.backups.checksum}: {row.sha256.slice(0, 12)}…
                 </span>
               ) : null}
+              {(row.objects?.length || 0) > 1 ? (
+                <div className="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>{t.common.database}</th>
+                        <th>{t.backups.size}</th>
+                        <th>{t.backups.checksum}</th>
+                        <th>{t.common.actions}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {(row.objects || []).map((obj) => (
+                        <tr key={obj.key}>
+                          <td>{obj.database}</td>
+                          <td>{formatBytes(obj.bytes || 0)}</td>
+                          <td title={obj.sha256}>{obj.sha256 ? `${obj.sha256.slice(0, 12)}…` : ''}</td>
+                          <td>
+                            <button
+                              className="ghost"
+                              type="button"
+                              onClick={() =>
+                                act(() =>
+                                  downloadAuth(
+                                    `/api/backups/runs/${row.id}/download?database=${encodeURIComponent(obj.database)}`,
+                                    `${obj.database}.backup`,
+                                  ),
+                                )
+                              }
+                            >
+                              {t.backups.download}
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              ) : null}
               {row.physicalKind || row.startLsn || row.parentRunId || row.timelineId || row.rootRunId || row.manifestKey ? (
                 <span className="muted">
                   {[
@@ -453,7 +539,7 @@ export function BackupsPage({
                     {t.common.cancel}
                   </button>
                 ) : null}
-                {row.status === 'success' ? (
+                {row.status === 'success' && (row.objects?.length || 0) <= 1 ? (
                   <button
                     className="ghost"
                     type="button"
@@ -462,6 +548,15 @@ export function BackupsPage({
                     }
                   >
                     {t.backups.download}
+                  </button>
+                ) : null}
+                {row.runManifestKey ? (
+                  <button
+                    className="ghost"
+                    type="button"
+                    onClick={() => act(() => openTextAuth(`/api/backups/runs/${row.id}/manifest`))}
+                  >
+                    {t.backups.manifest}
                   </button>
                 ) : null}
                 {row.status !== 'running' ? (
@@ -530,6 +625,7 @@ export function BackupsPage({
                   username: data.username,
                   password: data.password,
                   database: data.database,
+                  sourceDatabase: data.sourceDatabase || '',
                   ssl: (form.elements.namedItem('ssl') as HTMLInputElement | null)?.checked === true,
                   parallel: restoreCodec === 'pg-custom' ? Number(data.parallel || 0) : 0,
                   verify: (form.elements.namedItem('verify') as HTMLInputElement | null)?.checked === true,
@@ -547,8 +643,10 @@ export function BackupsPage({
               name="backupId"
               required
               disabled={!logicalRestores.length}
+              value={restoreRunId}
               onChange={(e) => {
                 const hit = logicalRestores.find((r) => r.id === e.target.value)
+                setRestoreRunId(e.target.value)
                 setRestoreCodec(hit?.codec || '')
               }}
             >
@@ -579,6 +677,18 @@ export function BackupsPage({
             {t.backups.dbName}
             <input name="database" required />
           </label>
+          {restoreRun && (restoreRun.objects?.length || 0) > 1 ? (
+            <label>
+              {t.backups.sourceDatabase}
+              <select name="sourceDatabase" key={restoreRun.id} defaultValue={restoreRun.objects?.[0]?.database || ''}>
+                {(restoreRun.objects || []).map((obj) => (
+                  <option key={obj.database} value={obj.database}>
+                    {obj.database}
+                  </option>
+                ))}
+              </select>
+            </label>
+          ) : null}
           {restoreCodec === 'pg-custom' ? (
             <label>
               {t.backups.parallel}
@@ -601,7 +711,9 @@ export function BackupsPage({
           {restores.map((row) => (
             <article key={row.id}>
               <div className="row">
-                <strong>{row.database}</strong>
+                <strong>
+                  {row.sourceDatabase ? `${row.sourceDatabase} → ${row.database}` : row.database}
+                </strong>
                 <span className="tag">{row.status}</span>
               </div>
               <span className="muted">{when(row.startedAt)}</span>

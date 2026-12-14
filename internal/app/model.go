@@ -2,8 +2,10 @@ package app
 
 import (
 	"encoding/json"
+	"strings"
 	"time"
 
+	"dmsx/internal/engine"
 	"dmsx/internal/healthcheck"
 	"dmsx/internal/retention"
 	"dmsx/internal/schedule"
@@ -37,16 +39,26 @@ type WalSegment struct {
 	UploadedAt time.Time `json:"uploadedAt"`
 }
 
+// Scope is the set of databases on one instance that dmsx may touch. A
+// connection identifies an instance; the databases are a selection on it.
+type Scope struct {
+	Databases []string `json:"databases"`
+}
+
 type Database struct {
-	ID              string `json:"id"`
-	Name            string `json:"name"`
-	Engine          string `json:"engine"`
-	Host            string `json:"host"`
-	Port            int    `json:"port"`
-	Username        string `json:"username"`
-	Password        string `json:"password,omitempty"`
-	HasPassword     bool   `json:"hasPassword"`
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Engine      string `json:"engine"`
+	Host        string `json:"host"`
+	Port        int    `json:"port"`
+	Username    string `json:"username"`
+	Password    string `json:"password,omitempty"`
+	HasPassword bool   `json:"hasPassword"`
+	// Database is the default database of the instance. It is the fallback for
+	// a statement that names no schema, and it is the only field a record
+	// written before Scope existed carries.
 	Database        string `json:"database"`
+	Scope           *Scope `json:"scope,omitempty"`
 	SSL             bool   `json:"ssl"`
 	Version         string `json:"version"`
 	IncludeTriggers bool   `json:"includeTriggers"`
@@ -56,6 +68,56 @@ type Database struct {
 	// before unavailable, notify on change.
 	HealthCheck *healthcheck.Config `json:"healthCheck,omitempty"`
 	CreatedAt   time.Time           `json:"createdAt"`
+}
+
+// SelectedDatabases is the connection scope. A record written before Scope
+// existed holds one name in Database, so it reads as a scope of one.
+func (d Database) SelectedDatabases() []string {
+	names := cleanNames(d.Scope)
+	if len(names) == 0 && d.Database != "" {
+		return []string{d.Database}
+	}
+	return names
+}
+
+// normalizeScope writes the default database into the scope and the first
+// scope name into the default database, so both spellings name the same set.
+func (d *Database) normalizeScope() {
+	names := cleanNames(d.Scope)
+	if d.Database != "" && !containsName(names, d.Database) {
+		names = append([]string{d.Database}, names...)
+	}
+	if len(names) == 0 {
+		return
+	}
+	if d.Database == "" {
+		d.Database = names[0]
+	}
+	d.Scope = &Scope{Databases: names}
+}
+
+func cleanNames(scope *Scope) []string {
+	if scope == nil {
+		return nil
+	}
+	var names []string
+	for _, name := range scope.Databases {
+		name = strings.TrimSpace(name)
+		if name == "" || containsName(names, name) {
+			continue
+		}
+		names = append(names, name)
+	}
+	return names
+}
+
+func containsName(names []string, name string) bool {
+	for _, item := range names {
+		if item == name {
+			return true
+		}
+	}
+	return false
 }
 
 func (d Database) healthConfig() healthcheck.Config {
@@ -102,11 +164,14 @@ type Storage struct {
 }
 
 type BackupConfig struct {
-	ID             string            `json:"id"`
-	Name           string            `json:"name"`
-	DatabaseID     string            `json:"databaseId"`
-	StorageID      string            `json:"storageId"`
-	Method         string            `json:"method"`
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	DatabaseID string `json:"databaseId"`
+	StorageID  string `json:"storageId"`
+	Method     string `json:"method"`
+	// Databases is the scope of this plan. Empty means every database of the
+	// connection, which is what a plan written before scopes existed keeps.
+	Databases      []string          `json:"databases,omitempty"`
 	Schedule       schedule.Schedule `json:"schedule"`
 	Retention      retention.Policy  `json:"retention"`
 	Encrypted      bool              `json:"encrypted"`
@@ -134,11 +199,13 @@ type BackupConfig struct {
 }
 
 type BackupRun struct {
-	ID         string     `json:"id"`
-	ConfigID   string     `json:"configId"`
-	DatabaseID string     `json:"databaseId"`
-	StorageID  string     `json:"storageId"`
-	Status     string     `json:"status"`
+	ID         string `json:"id"`
+	ConfigID   string `json:"configId"`
+	DatabaseID string `json:"databaseId"`
+	StorageID  string `json:"storageId"`
+	Status     string `json:"status"`
+	// FileName, Bytes, SHA256 and Codec describe the first object of the run,
+	// which is the whole run when the scope has one database.
 	FileName   string     `json:"fileName"`
 	Codec      string     `json:"codec"`
 	Encrypted  bool       `json:"encrypted"`
@@ -147,6 +214,14 @@ type BackupRun struct {
 	Error      string     `json:"error"`
 	StartedAt  time.Time  `json:"startedAt"`
 	FinishedAt *time.Time `json:"finishedAt,omitempty"`
+
+	// Objects lists one stored object per database of the run, so a restore
+	// can pick one database out of a multi-database run.
+	Objects []RunObject `json:"objects,omitempty"`
+	// RunManifestKey is the manifest naming every object of a run with more
+	// than one database. It is empty for a single-database run, and it is not
+	// the PostgreSQL physical backup_manifest below.
+	RunManifestKey string `json:"runManifestKey,omitempty"`
 
 	// Physical chain fields. Empty for logical dumps.
 	PhysicalKind string `json:"physicalKind,omitempty"` // FULL | INCR
@@ -161,6 +236,46 @@ type BackupRun struct {
 	ForceFull bool `json:"forceFull,omitempty"`
 }
 
+// RunObject is one stored object of a backup run and the database it holds.
+type RunObject struct {
+	Database string `json:"database"`
+	Key      string `json:"key"`
+	Bytes    int64  `json:"bytes"`
+	SHA256   string `json:"sha256"`
+	Codec    string `json:"codec"`
+	// Start and End are the log positions dmsx read around this database's
+	// dump. The snapshot lies between them; neither one pins it exactly.
+	Start *engine.SnapshotPosition `json:"start,omitempty"`
+	End   *engine.SnapshotPosition `json:"end,omitempty"`
+}
+
+// RunManifest is the object that names every database of a run with more than
+// one database. It keeps the run addressable as one restore point even though
+// each database is its own dump.
+type RunManifest struct {
+	RunID       string             `json:"runId"`
+	ConfigID    string             `json:"configId"`
+	DatabaseID  string             `json:"databaseId"`
+	Instance    string             `json:"instance"`
+	Engine      string             `json:"engine"`
+	Encrypted   bool               `json:"encrypted"`
+	StartedAt   time.Time          `json:"startedAt"`
+	FinishedAt  *time.Time         `json:"finishedAt,omitempty"`
+	Consistency string             `json:"consistency"`
+	Databases   []ManifestDatabase `json:"databases"`
+}
+
+// ManifestDatabase is one database entry of RunManifest.
+type ManifestDatabase struct {
+	Database string                   `json:"database"`
+	Key      string                   `json:"key"`
+	Bytes    int64                    `json:"bytes"`
+	SHA256   string                   `json:"sha256"`
+	Codec    string                   `json:"codec"`
+	Start    *engine.SnapshotPosition `json:"start,omitempty"`
+	End      *engine.SnapshotPosition `json:"end,omitempty"`
+}
+
 type RestoreTarget struct {
 	Host     string `json:"host"`
 	Port     int    `json:"port"`
@@ -168,6 +283,9 @@ type RestoreTarget struct {
 	Password string `json:"password"`
 	Database string `json:"database"`
 	SSL      bool   `json:"ssl"`
+	// SourceDatabase picks one database out of a multi-database run. It is
+	// required when the run holds more than one, and ignored when it holds one.
+	SourceDatabase string `json:"sourceDatabase,omitempty"`
 	// Parallel is pg_restore -j. Values above 1 stage the dump to a temp file.
 	Parallel int `json:"parallel,omitempty"`
 	// Verify runs a post-restore probe and records a short report.
@@ -175,16 +293,18 @@ type RestoreTarget struct {
 }
 
 type RestoreRun struct {
-	ID         string     `json:"id"`
-	BackupID   string     `json:"backupId"`
-	DatabaseID string     `json:"databaseId"`
-	Engine     string     `json:"engine"`
-	Database   string     `json:"database"`
-	Status     string     `json:"status"`
-	Error      string     `json:"error"`
-	Report     string     `json:"report,omitempty"`
-	StartedAt  time.Time  `json:"startedAt"`
-	FinishedAt *time.Time `json:"finishedAt,omitempty"`
+	ID         string `json:"id"`
+	BackupID   string `json:"backupId"`
+	DatabaseID string `json:"databaseId"`
+	Engine     string `json:"engine"`
+	Database   string `json:"database"`
+	// SourceDatabase is the database inside the run that was restored.
+	SourceDatabase string     `json:"sourceDatabase,omitempty"`
+	Status         string     `json:"status"`
+	Error          string     `json:"error"`
+	Report         string     `json:"report,omitempty"`
+	StartedAt      time.Time  `json:"startedAt"`
+	FinishedAt     *time.Time `json:"finishedAt,omitempty"`
 }
 
 type ArchivePlan struct {

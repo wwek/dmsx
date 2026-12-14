@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/url"
 	"strconv"
+	"strings"
 )
 
 func dumpMongo(ctx context.Context, src Source, output io.Writer) (Format, error) {
@@ -69,4 +70,14 @@ func PingMongo(ctx context.Context, src Source) error {
 		return fmt.Errorf("mongodump: %s", redact(redact(err.Error(), src.Password), uriArg(src)))
 	}
 	return nil
+}
+
+// runMongosh runs a script with mongosh --nodb and returns its stdout. A
+// script that signs in itself keeps both passwords out of the process list.
+func runMongosh(ctx context.Context, script string) (string, error) {
+	var stdout strings.Builder
+	if _, err := runCapture(ctx, "mongosh", []string{"--nodb", "--quiet"}, nil, strings.NewReader(script), &stdout, 16<<10); err != nil {
+		return stdout.String(), fmt.Errorf("mongosh: %w", err)
+	}
+	return stdout.String(), nil
 }

@@ -44,7 +44,15 @@ Dependencies point one way: `cmd/dmsx` → `internal/app` → engines, storage, 
 
 ## Whole-database backup
 
-A due plan starts one backup. The native tool writes to a pipe. Plain SQL is compressed with zstd in that pipe. An optional AES-GCM stream seals the bytes. Storage reads the pipe and uploads it. A slow upload stalls the dump. The disk does not hold a second full copy.
+A connection is one instance. The databases it covers are a selection on it (`Database.Scope.databases`), and the single `Database` field stays as the default database that DDL and archive fall back to. A record written before scopes existed carries only that field and reads as a scope of one; nothing rewrites it.
+
+`POST /api/databases/:id/discover` asks the server for the databases the stored login can reach: `SHOW DATABASES` on MySQL and MariaDB, `pg_database` without the templates on PostgreSQL, and `listDatabases` through `mongosh` on MongoDB. The catalog trims the answer to that login's grants, so a limited account lists only its own databases. System databases (`information_schema`, `performance_schema`, `mysql`, `sys`; `template0`, `template1`, `postgres`; `admin`, `local`, `config`) come back on a separate list that the console folds away as not selectable, and `validateConnection` and `validateConfig` refuse them, so an API call cannot put one into a scope or a plan.
+
+A due plan starts one backup. A plan names its own databases, and an empty list means the connection scope. The run dumps one database at a time, so each database is its own snapshot: dmsx does not take a global read lock and does not claim one instant across the instance. The native tool writes to a pipe. Plain SQL is compressed with zstd in that pipe. An optional AES-GCM stream seals the bytes. Storage reads the pipe and uploads it. A slow upload stalls the dump. The disk does not hold a second full copy.
+
+A run stores one object per database. One database keeps the key `backups/<connectionID>/<stamp>_<runID>.sql.zst`. Several databases put each object under `backups/<connectionID>/<stamp>_<runID>/<database>.sql.zst` and add one `manifest.json` beside them, recording each database's key, bytes, SHA-256 and the log position read before and after that dump (`SHOW BINARY LOG STATUS` or `SHOW MASTER STATUS` plus `gtid_executed` on MySQL, `pg_current_wal_lsn()` on PostgreSQL). The position is read through the same login, so a backup user that may not read the log records the reason instead, and the backup still runs. `mysqldump --databases` is not used, so a single database's object carries no `CREATE DATABASE` or `USE` and restores into another database name.
+
+Retention and deletion work on a run: the objects of every database, the manifest, and the physical sidecars go together, and a run that fails halfway has the objects it already wrote removed.
 
 Engines:
 
@@ -55,9 +63,9 @@ Engines:
 
 What the operator can do with a finished backup:
 
-- download it
-- delete the record and the stored object
-- restore MySQL, MariaDB, PostgreSQL custom dumps and MongoDB archives into a target that is not saved. A PostgreSQL custom restore leaves ownership and grants to the restoring role, and skips extension and user-mapping entries.
+- download it, one object per database
+- delete the record and the objects it owns
+- restore MySQL, MariaDB, PostgreSQL custom dumps and MongoDB archives into a target that is not saved. A run with several databases asks which one to restore, and only that database is written. A PostgreSQL custom restore leaves ownership and grants to the restoring role, and skips extension and user-mapping entries.
 - leave a physical base backup as a tar download
 
 A plan can be hourly, daily, weekly, monthly or cron. Retention is a count, a time window, or GFS. A failed plan retries until its limit. Deleting a database deletes its plans, its backup records, its backup objects, its archive jobs and its WAL segments.
