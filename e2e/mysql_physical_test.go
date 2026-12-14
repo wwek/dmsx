@@ -134,6 +134,7 @@ func TestMySQLPhysicalBackupAndRestore(t *testing.T) {
 		t.Fatalf("restore failed: %v\nreport: %v", restored["error"], restored["report"])
 	}
 	report := fmt.Sprint(restored["report"])
+	t.Logf("restore report: %s", report)
 	for table, want := range baseline {
 		if !strings.Contains(report, table+" "+want) {
 			t.Fatalf("restore report does not carry %s %s:\n%s", table, want, report)
