@@ -1,0 +1,11 @@
+.git
+.gitignore
+.local
+/data
+/bin
+/dist
+web/node_modules
+web/dist
+internal/onlineddl/gh-ost
+internal/server/ui/*
+!internal/server/ui/.gitkeep
