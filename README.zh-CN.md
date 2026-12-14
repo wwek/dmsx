@@ -26,6 +26,10 @@ dmsx 会导出、删除和替换你指定数据库里的数据。归档默认只
 
 一次多库运行产出**每库一个对象 + 一个 `manifest.json`**：每个对象可以单独下载、单独恢复到另一个库名；`manifest.json` 记下每个库的对象键、字节数、SHA-256，以及这次导出前后读到的 binlog 位点（或 GTID；PostgreSQL 记 WAL LSN）。多库运行**不是跨库一致快照**：每个库各自一份快照，需要跨库一致请用单库计划。
 
+MySQL 还有第二种方式。**物理备份**在数据库所在主机上跑 Percona XtraBackup，把它 `--stream=xbstream` 的输出直接存下来：大实例按页拷贝，不用当 SQL 再读一遍。这个对象是 `mysql-xbstream`，走同一条管道压缩、可选加密。运行记录写 `method: physical`，codec 说明流里装的是什么，所以同一连接上的逻辑备份和物理备份分得开。工具必须跑在数据文件所在的主机上，所以它走连接的 SSH 设置；那台主机要装和服务器同系列的 XtraBackup，dmsx 开跑前会比对版本，不一致直接拒绝。流式备份本身没有 prepare，所以恢复时 dmsx 会执行 `xbstream -x` 和 `xtrabackup --prepare`。
+
+物理备份是整个实例，所以恢复时填的是**数据目录**，不是库名。dmsx 在那台主机上解包并 prepare 这个目录；再给一个端口，就会在副本上临时起第二个实例（只绑回环），把每张表的 `COUNT(*)` 和 `CHECKSUM TABLE` 读回来写进恢复报告，然后把这个实例关掉。副本留在磁盘上。XtraBackup 的增量备份没有实现：prepare 增量链需要父备份的文件留在数据库主机上。
+
 备份过程中，运行 dmsx 的机器上不会再存一份完整文件。
 
 ### 历史数据归档
@@ -88,7 +92,7 @@ docker run -d --name dmsx \
 
 | 项目 | 范围 |
 | --- | --- |
-| 数据库 | MySQL、MariaDB、PostgreSQL（逻辑备份与物理备份）、MongoDB |
+| 数据库 | MySQL（逻辑备份与物理备份）、MariaDB、PostgreSQL（逻辑备份与物理备份）、MongoDB |
 | 存储 | S3、七牛、本地目录、SFTP、FTP、Azure Blob、Google Drive、SMB、rclone |
 | 可以做的事 | 定时备份、多库勾选、保留清理、按库恢复、单表归档（暂存/清单/清除）、归档回灌、历史查询、大表 DDL |
 | 页面地址 | 默认 `127.0.0.1:8080`，用 `DMSX_ADDR` 修改 |
@@ -106,7 +110,7 @@ docker run -d --name dmsx \
 
 一次运行覆盖几个库就传几个对象：单库运行沿用原来的键 `backups/<连接ID>/<时刻>_<运行ID>.sql.zst`；多库运行每个对象放在 `backups/<连接ID>/<时刻>_<运行ID>/<库名>.sql.zst`，同一个前缀下再写一份 `manifest.json`。保留策略按「一次运行」整体删除：过期运行的所有对象和它的 manifest 一起删，不留孤儿对象。运行中途失败时，已经传完的对象也会被删掉，失败运行不构成恢复点。
 
-S3 和七牛同一时刻只传一块 16 MiB，满 1000 块就换下一个对象，最后写 manifest。PostgreSQL 物理备份是 `pg_basebackup --pgdata=- --format=tar`，可选重建 `backup_manifest` 侧车以支持 PG 17+ 增量链，也可开启 `pg_receivewal` 上传 WAL 段。密码写在权限 `0600` 的客户端配置里，不放进进程参数。SSH 只做本地端口转发。从未跑过的计划会立刻视为到期。
+S3 和七牛同一时刻只传一块 16 MiB，满 1000 块就换下一个对象，最后写 manifest。PostgreSQL 物理备份是 `pg_basebackup --pgdata=- --format=tar`，可选重建 `backup_manifest` 侧车以支持 PG 17+ 增量链，也可开启 `pg_receivewal` 上传 WAL 段。MySQL 物理备份是 `xtrabackup --backup --stream=xbstream`，经 SSH 在数据库主机上执行；登录信息从这条命令的标准输入写进脚本自建的 `0700` 目录、退出即删，不进进程参数。其余场景 SSH 只做本地端口转发。从未跑过的计划会立刻视为到期。
 
 ### 归档与历史查询
 

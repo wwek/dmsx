@@ -26,6 +26,10 @@ A connection is one instance. On the connection page, "List databases" reads the
 
 A run over several databases stores **one object per database plus one `manifest.json`**: every object downloads on its own and restores on its own into another database name, and the manifest records each database's object key, byte count, SHA-256 and the binlog position (or GTID; WAL LSN on PostgreSQL) read around that dump. A run over several databases is **not one cross-database snapshot**: each database is its own snapshot, so use a single-database plan when you need one point in time across them.
 
+MySQL has a second mode. A **physical** plan runs Percona XtraBackup on the database host and stores its `--stream=xbstream` output, so a large instance is copied page by page instead of being read as SQL. That object is `mysql-xbstream`, and the same pipeline compresses it and optionally seals it. The run record says `method: physical` and the codec says which stream it holds, so a logical and a physical run of one connection stay apart. The tool has to run where the data files are, so it goes over the connection's SSH settings; install the XtraBackup release that matches the server's series on that host, because dmsx compares the two before it starts and refuses a mismatch. A streamed backup is not prepared, so dmsx runs `xbstream -x` and `xtrabackup --prepare` as part of the restore.
+
+A physical backup is the whole instance, so its restore names a **data directory**, not a database name. dmsx unpacks and prepares that directory on the host, and when you also give a port it starts a second server on the copy (loopback only), reads every table's `COUNT(*)` and `CHECKSUM TABLE` back into the restore report, and stops that server again. The copy stays on disk. Incremental XtraBackup backups are not implemented: preparing a chain needs the parent backup's files on the database host.
+
 The machine running dmsx does not keep a second full copy of the backup on its own disk.
 
 ### Archive old rows
@@ -106,7 +110,7 @@ Dump-tool stdout follows one pipe: `mysqldump` / `mariadb-dump` / `pg_dump` / `p
 
 A run stores one object per database: a single-database run keeps the key `backups/<connectionID>/<stamp>_<runID>.sql.zst`, and a run over several databases puts each object under `backups/<connectionID>/<stamp>_<runID>/<database>.sql.zst` beside one `manifest.json`. Retention works on a run, so an expired run takes all of its objects and its manifest with it and leaves nothing behind. A run that fails halfway has the objects it already wrote removed, so a failed run is not a restore point. A physical PostgreSQL run stays one object.
 
-S3 and Qiniu keep a single 16 MiB part in flight, roll to the next object at 1000 parts, and write the manifest last. PostgreSQL physical backup is `pg_basebackup --pgdata=- --format=tar`, with an optional reconstructed `backup_manifest` sidecar for PG 17+ incremental chains and optional `pg_receivewal` segment upload. Passwords go into a mode `0600` client file, not onto the process arguments. SSH is a local port forward. A plan that has never run is due immediately.
+S3 and Qiniu keep a single 16 MiB part in flight, roll to the next object at 1000 parts, and write the manifest last. PostgreSQL physical backup is `pg_basebackup --pgdata=- --format=tar`, with an optional reconstructed `backup_manifest` sidecar for PG 17+ incremental chains and optional `pg_receivewal` segment upload. MySQL physical backup is `xtrabackup --backup --stream=xbstream`, run on the database host through SSH; its login travels on that command's stdin into a `0700` directory the script deletes on exit, so the password is never a process argument. Otherwise SSH is a local port forward. A plan that has never run is due immediately.
 
 ### Archive and history lookup
 

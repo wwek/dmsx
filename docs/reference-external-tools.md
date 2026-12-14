@@ -140,7 +140,7 @@
 | --- | --- |
 | 定位 | MySQL 物理热备；xbcloud 把 xbstream 流直接写进对象存储 |
 | 来源 | <https://docs.percona.com/percona-xtrabackup/8.4/xbcloud-binary-overview.html> |
-| 在 dmsx 的落点 | plan.md 4.3 节"被否掉的方案"（物理备份不在本轮范围）；未来若要 MySQL 物理备份，这是首选 |
+| 在 dmsx 的落点 | MySQL 物理备份（M5）：`engine/mysql_physical.go`、`tunnel/exec.go` |
 
 已提取事实：
 
@@ -152,7 +152,31 @@
 6. 支持部分恢复：`xbcloud get <name> ibdata1 sakila/payment.ibd` 只取需要的分块。
 7. 8.4.0-8 把 `--incremental-basedir` / `--incremental-dir` 改名（旧名仍接受但有弃用警告）。
 
-判断依据：这是"物理备份也流式"的成熟答案；本轮不做，是因为 MySQL 物理备份的恢复路径（prepare + 拷回数据目录）与 dmsx 现有的"恢复到另一个库"模型完全不同，属于独立里程碑。
+判断依据：这是"物理备份也流式"的成熟答案。本轮（M5）接入了流式备份与"恢复到另一个数据目录"两条路，理由与取舍见 3.2.1。
+
+### 3.2.1 流式物理备份落地时核对过的原文
+
+| 项 | 内容 |
+| --- | --- |
+| 备份流 | <https://docs.percona.com/percona-xtrabackup/8.4/take-streaming-backup.html> |
+| 恢复流程 | <https://docs.percona.com/percona-xtrabackup/8.4/restore-a-backup-from-xbstream.html>、社区回答 <https://forums.percona.com/t/how-to-use-xbstream-to-restore/34233/2> |
+| 参考实现（只学设计） | <https://github.com/wal-g/wal-g/blob/master/docs/MySQL.md> |
+| 许可证 | Percona XtraBackup：GPLv2；wal-g：见仓库 LICENSE（GitHub 元数据为 `NOASSERTION`，非 SPDX 标准头）；Databasus：Apache-2.0 |
+
+已提取事实：
+
+1. **`--stream` 就是 xbstream**：8.4 文档的写法是 `xtrabackup --stream`，`--stream=xbstream` 是老写法，两者都进 STDOUT；"xtrabackup uses xbstream to stream all of the data files to STDOUT"。
+2. **流式备份必须 prepare 才能恢复**：文档原文 "The streamed backup must be prepared before restoration. Streaming mode does not prepare the backup." 恢复是 `xbstream -x -C <dir>`，再 `xtrabackup --prepare --target-dir=<dir>`，最后 `--copy-back` 或直接在目录上起 mysqld。
+3. **版本必须与服务端同系列**：8.4 的 XtraBackup 不能备 8.0/9.x；错配的典型后果是"备出来了但 prepare 不过"。
+4. **压缩可以两边做**：`--compress` 在 8.4 默认 ZSTD，落地成 `*.zst`，恢复前要 `--decompress`；而 xbstream 本身是个容器，把整条流交给管道 zstd 一样能压，恢复时先解压再喂 `xbstream -x`，少一个 `--decompress` 步骤。dmsx 选后者，因为管道已经在做 zstd，且 `CompressInPipeline` 与逻辑备份同构。
+5. **权限**：备份账号需要 `BACKUP_ADMIN`、`PROCESS`、`RELOAD`、`LOCK TABLES`、`REPLICATION CLIENT`，8.4 还要 `performance_schema.log_status` / `keyring_component_status` / `replication_group_members` 的 `SELECT`。
+6. **wal-g 的设计（学思路，不抄代码）**：它把流式备份拆成三个可配置命令——`WALG_STREAM_CREATE_COMMAND`（`xtrabackup --backup --stream=xbstream --datadir=...`）、`WALG_STREAM_RESTORE_COMMAND`（`xbstream -x -C <datadir>`）、`WALG_MYSQL_BACKUP_PREPARE_COMMAND`（`xtrabackup --prepare --target-dir=<datadir>`），恢复步骤写的是"停库 → 清 datadir → fetch+prepare → 起库 → 按需 `SET GTID_PURGED`"。dmsx 的备份脚本、解包脚本、prepare 就是这三段，但用 Go 拼且密码走 stdin。
+7. **wal-g 踩过的坑**：单流压缩是单线程，1.1TB 的库上 `xtrabackup | pzstd` 40 分钟、wal-g 单流 2 小时 35 分，最后靠 `WALG_STREAM_SPLITTER_PARTITIONS` 分片并行才追平（issue #1657）。dmsx 目前也是单流 + 单 zstd writer，大库会是同一个瓶颈，已记入遗留问题。
+8. **增量**：wal-g 明确"增量只在 `xtrabackup-push` 里支持"，因为它要理解 xtrabackup 的文件格式。dmsx 不做：增量链的 prepare 需要父备份的文件留在数据库主机上，与"不留中间文件"的约束冲突。
+
+判断依据：备份用 `--stream=xbstream` 直连管道，恢复用"解包到新数据目录 + prepare + 临时起实例校验"，是既不落中间文件、又能真正读出数据的唯一组合；代价是恢复目标必须是主机上的数据目录，不能像逻辑备份那样恢复成另一个库名。
+
+许可证结论：以上都**没有逐行抄**。Percona XtraBackup 与 MySQL Shell 是 GPLv2，dmsx 只以子进程方式调用二进制（与已有的 `mysqldump`、`pg_dump` 同类）。wal-g 的 LICENSE 不是标准 SPDX 头，只作为设计参考；Databasus 是 Apache-2.0，dmsx 沿用它的管道设计并已在 `NOTICE.md` 注明。落到 dmsx 的代码全部是这个仓库自己写的，脚本形态与参数选择依据上面这些原文。
 
 ### 3.3 MySQL 8.4 在线 DDL（官方手册 17.12.1）
 

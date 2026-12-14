@@ -15,13 +15,14 @@ dmsx process
    SQLite metadata repo + master key
    │
    ├── database client tools (mysqldump, pg_dump, pg_basebackup, mongodump, gh-ost)
+   ├── SSH command execution on a database host (xtrabackup, xbstream)
    └── storage (filesystem, S3, GCS, Azure, OSS, Swift, SSH, Qiniu)
 ```
 
 - One process. There is no worker, no separate admin service, and no internal PostgreSQL.
 - The metadata repo in `DMSX_DATA` remembers connections, plans and outcomes. Backup payloads are not rows in that database.
 - Database client tools come from the machine, or from the container image. dmsx does not ship a copy of every server version. The package script embeds the official gh-ost release into the dmsx executable.
-- Backups run from this process over the network, or through an SSH local port forward. Nothing of dmsx is installed on the database host.
+- Backups run from this process over the network, or through an SSH local port forward. A MySQL physical backup is the exception: `xtrabackup` reads and writes the server's own files, so dmsx starts it on the database host over SSH and keeps only its stdout. Nothing of dmsx is installed on the database host.
 
 ## Layout
 
@@ -56,17 +57,21 @@ Retention and deletion work on a run: the objects of every database, the manifes
 
 Engines:
 
-- MySQL and MariaDB: `mysqldump` / `mariadb-dump`, SQL, pipeline zstd
+- MySQL and MariaDB logical: `mysqldump` / `mariadb-dump`, SQL, pipeline zstd
+- MySQL physical: `xtrabackup --backup --stream=xbstream` on the database host, codec `mysql-xbstream`, pipeline zstd. Full only.
 - PostgreSQL logical: `pg_dump -Fc`
 - PostgreSQL physical: `pg_basebackup` tar on stdout, including the WAL fetched for that base backup. A reconstructed `backup_manifest` sidecar enables PG 17+ incremental chains (`full_incr` plans).
 - MongoDB: `mongodump --archive --gzip`
+
+A MySQL physical run is the whole instance in one stream, so it stores one object with no `manifest.json`: the record's `method`, `codec` (`mysql-xbstream`) and `physicalKind` (`FULL`) are what distinguish it from a logical dump of the same connection, and the stream carries xtrabackup's own `xtrabackup_checkpoints` and `xtrabackup_binlog_info` for the restore. `physicalMode` is forced to `full` and `physicalCodec` is cleared, because the pipeline does the compression and xtrabackup's increments need the parent's files on the database host. The tool's login is written on the command's stdin into a `0700` directory the remote script removes on exit, so the password is not a process argument on either machine.
 
 What the operator can do with a finished backup:
 
 - download it, one object per database
 - delete the record and the objects it owns
 - restore MySQL, MariaDB, PostgreSQL custom dumps and MongoDB archives into a target that is not saved. A run with several databases asks which one to restore, and only that database is written. A PostgreSQL custom restore leaves ownership and grants to the restoring role, and skips extension and user-mapping entries.
-- leave a physical base backup as a tar download
+- leave a PostgreSQL physical base backup as a tar download
+- restore a MySQL physical backup into a data directory on the host: `xbstream -x` then `xtrabackup --prepare`. The target directory must be absent or empty; dmsx refuses one that holds files and deletes nothing. With a port, dmsx starts a second server on the copy (`--no-defaults`, loopback, `--mysqlx=0`, its own socket/pid/log inside the directory), reads each table's `COUNT(*)` and `CHECKSUM TABLE` through an SSH forward, keeps them in the restore report, and stops that server by its pid file. The copy stays on disk.
 
 A plan can be hourly, daily, weekly, monthly or cron. Retention is a count, a time window, or GFS. A failed plan retries until its limit. Deleting a database deletes its plans, its backup records, its backup objects, its archive jobs and its WAL segments.
 

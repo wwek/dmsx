@@ -439,6 +439,14 @@ PG 有一个相关但不同的能力：`IncludeSchemas []string` 是"在一个�
 - 完成判据：一次演练能给出"可恢复 / 不可恢复 + 原因"的结论；失败必须让通知通道响。
 - 预估：3–4 天。
 
+### M6 · MySQL 物理备份：一个连接两种模式（目标 3 的补位，先于 M5 落地）
+
+- 内容：MySQL 加物理备份。备份在数据库主机上跑 `xtrabackup --backup --stream=xbstream`，stdout 经 SSH 进现有管道（zstd → 可选 AES-GCM → 存储），本机不落中间文件；恢复是 `xbstream -x` + `xtrabackup --prepare` 到另一个数据目录，给了端口就在副本上临时起第二个实例、读回每张表的 `COUNT(*)` 与 `CHECKSUM TABLE`、再关掉。运行记录加 `method`，codec 用 `mysql-xbstream` 与逻辑的 `mysql-sql` 区分；`physicalMode` 强制 `full`。
+- 为什么在这里：它是「逻辑备份之外再要一种模式」的最小完整闭环——备份能出、能存、能恢复到另一个实例并校验——而不把增量链、PITR 这些需要父备份留在数据库主机上的能力一起拖进来。
+- 完成判据：真 MySQL 8.4 + 真 `xtrabackup 8.4` 的 e2e 跑通（`e2e/mysql_physical_test.go`，compose 文件 `e2e/docker-compose.physical.yml`）：清单里的两张表在恢复报告里行数与校验和一致、临时实例已停、数据目录在；同一连接上的逻辑备份仍能跑且能恢复成另一个库名。
+- 明确不做：`--incremental*` 增量链（prepare 需要父备份的文件在数据库主机上，与「不留中间文件」冲突）；binlog 归档与 PITR；MariaDB（走 `mariabackup`，是另一条路径）。
+- 预估：3–4 天。
+
 顺序依赖图：
 
 ```
