@@ -23,9 +23,11 @@ import (
 const usage = `usage: dmsx [command]
 
 commands:
-  serve            run the console and the scheduler (default)
-  reset-password   set a new operator password, read from the terminal or stdin
-  healthcheck      exit 0 when the console on DMSX_ADDR answers, 1 otherwise
+  serve              run the console and the scheduler (default)
+  reset-password     set a new operator password, read from the terminal or stdin
+  healthcheck        exit 0 when the console on DMSX_ADDR answers, 1 otherwise
+  export <file>      write all metadata records and master.key to a 0600 file
+  import <file>      load an export into an empty DMSX_DATA directory
 `
 
 func main() {
@@ -40,6 +42,10 @@ func main() {
 		os.Exit(resetPassword(os.Stdin, os.Stderr))
 	case "healthcheck":
 		os.Exit(healthcheck(os.Stderr))
+	case "export":
+		os.Exit(exportData(os.Args[2:], os.Stdout, os.Stderr))
+	case "import":
+		os.Exit(importData(os.Args[2:], os.Stdout, os.Stderr))
 	case "help", "-h", "--help":
 		fmt.Print(usage)
 	default:
@@ -123,6 +129,34 @@ func readPassword(stdin *os.File, stderr io.Writer) (string, error) {
 		return "", fmt.Errorf("the two passwords differ")
 	}
 	return string(first), nil
+}
+
+func exportData(args []string, stdout, stderr io.Writer) int {
+	if len(args) != 1 {
+		fmt.Fprintln(stderr, "usage: dmsx export <file>")
+		return 2
+	}
+	summary, err := app.ExportData(env("DMSX_DATA", "data"), args[0])
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "exported %d records to %s (schema %d)\n", summary.Records, summary.File, summary.SchemaVersion)
+	return 0
+}
+
+func importData(args []string, stdout, stderr io.Writer) int {
+	if len(args) != 1 {
+		fmt.Fprintln(stderr, "usage: dmsx import <file>")
+		return 2
+	}
+	summary, err := app.ImportData(env("DMSX_DATA", "data"), args[0])
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return 1
+	}
+	fmt.Fprintf(stdout, "imported %d records into %s (schema %d)\n", summary.Records, env("DMSX_DATA", "data"), summary.SchemaVersion)
+	return 0
 }
 
 func healthcheck(stderr io.Writer) int {
