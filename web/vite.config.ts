@@ -10,7 +10,10 @@ export default defineConfig({
   },
   build: {
     outDir: '../internal/server/ui',
-    emptyOutDir: true,
+    // The output directory also holds the tracked placeholder that keeps
+    // //go:embed all:ui compiling in a checkout that never built the console,
+    // so vite must not empty it. `npm run build` clears what it wrote last time.
+    emptyOutDir: false,
     assetsDir: 'assets',
   },
 })

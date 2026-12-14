@@ -1,0 +1,4 @@
+The console is built into this directory by `npm run build` in web/ and is not
+part of the repository. This placeholder is what keeps //go:embed all:ui
+compiling in a checkout that has never built the console; `npm run build`
+leaves it alone.

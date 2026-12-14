@@ -21,6 +21,8 @@ jobs:
           go-version-file: go.mod
           cache: true
       - run: test -z "$(gofmt -l .)"
+      # Nothing here builds the console first: that is the check that a
+      # checkout without a bundle still compiles and passes its tests.
       - run: go test ./...
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -33,10 +35,13 @@ jobs:
           npm ci --cache ../.local/npm-cache
           npm test
           npm run build
-      - name: the console bundle has to match the source
+      - name: the console build lands where the binary embeds it
         run: |
-          git add -A internal/server/ui
-          git diff --cached --exit-code -- internal/server/ui
+          test -s internal/server/ui/index.html
+          ls internal/server/ui/assets/*.js >/dev/null
+          # The bundle is not in the repository, so this is the only place that
+          # proves the build output and the embed agree.
+          go build ./...
 
   e2e:
     runs-on: ubuntu-latest

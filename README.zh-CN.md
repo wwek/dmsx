@@ -128,7 +128,7 @@ go test ./...
 go test -tags e2e ./e2e
 ```
 
-控制台在 `web/`，技术栈是 Vite + React 19 + TypeScript，支持中英文。`npm run build` 输出到 `internal/server/ui`，由 Go 嵌入。HTTP API 使用 Gin。
+控制台在 `web/`，技术栈是 Vite + React 19 + TypeScript，支持中英文。`npm run build` 输出到 `internal/server/ui`，`go build` 时嵌入。产物不进仓库：没构建过控制台的检出照样能编译，`/` 会给出怎么构建的说明（`internal/server/ui/.gitkeep` 让嵌入指令始终有效）。打包发布前要先构建控制台，否则二进制里没有界面。HTTP API 使用 Gin。
 
 推送和 pull request 会跑这两条。
 

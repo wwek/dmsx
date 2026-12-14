@@ -128,7 +128,7 @@ go test ./...
 go test -tags e2e ./e2e
 ```
 
-The console lives in `web/` (Vite + React 19 + TypeScript, zh/en). `npm run build` writes into `internal/server/ui`, which the Go binary embeds. The HTTP API uses Gin.
+The console lives in `web/` (Vite + React 19 + TypeScript, zh/en). `npm run build` writes into `internal/server/ui`, and `go build` embeds whatever is there. The bundle is not in the repository: a checkout that has never built the console still compiles and serves an explanation at `/`, because `internal/server/ui/.gitkeep` keeps the embed directive valid. Build the console before you package a release, or the binary ships without one. The HTTP API uses Gin.
 
 GitHub Actions runs both on push and pull request.
 

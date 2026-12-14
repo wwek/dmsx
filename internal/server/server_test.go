@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -45,17 +46,29 @@ func TestCreateDatabaseAndStorage(t *testing.T) {
 		t.Fatalf("password leaked: %v", created["password"])
 	}
 
+	// The console is not in the repository. A checkout that has built it
+	// answers with the app shell; one that has not answers with what to run.
 	request = httptest.NewRequest(http.MethodGet, "/", nil)
 	response = httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
-	if response.Code != http.StatusOK || !bytes.Contains(response.Body.Bytes(), []byte("id=\"root\"")) || !bytes.Contains(response.Body.Bytes(), []byte("/assets/")) {
-		t.Fatalf("index %d %s", response.Code, response.Body.String())
+	if _, err := fs.ReadFile(uiFS, "ui/index.html"); err == nil {
+		if response.Code != http.StatusOK || !bytes.Contains(response.Body.Bytes(), []byte("id=\"root\"")) || !bytes.Contains(response.Body.Bytes(), []byte("/assets/")) {
+			t.Fatalf("index %d %s", response.Code, response.Body.String())
+		}
+	} else {
+		if response.Code != http.StatusServiceUnavailable || !bytes.Contains(response.Body.Bytes(), []byte("npm run build")) {
+			t.Fatalf("index without a bundle %d %s", response.Code, response.Body.String())
+		}
 	}
 	request = httptest.NewRequest(http.MethodGet, "/favicon.svg", nil)
 	response = httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
-	if response.Code != http.StatusOK || !bytes.Contains(response.Body.Bytes(), []byte("<svg")) {
-		t.Fatalf("favicon %d %s", response.Code, response.Body.String())
+	if _, err := fs.ReadFile(uiFS, "ui/favicon.svg"); err == nil {
+		if response.Code != http.StatusOK || !bytes.Contains(response.Body.Bytes(), []byte("<svg")) {
+			t.Fatalf("favicon %d %s", response.Code, response.Body.String())
+		}
+	} else if response.Code != http.StatusNotFound {
+		t.Fatalf("favicon without a bundle %d %s", response.Code, response.Body.String())
 	}
 }
 

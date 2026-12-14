@@ -1,6 +1,6 @@
 # Architecture
 
-dmsx is one process. It backs up MySQL, MariaDB, PostgreSQL and MongoDB, archives old MySQL rows, answers cold queries, and runs online DDL. The browser talks to that same process over a Gin HTTP API. The console is a Vite + React build embedded from `internal/server/ui`.
+dmsx is one process. It backs up MySQL, MariaDB, PostgreSQL and MongoDB, archives old MySQL rows, answers cold queries, and runs online DDL. The browser talks to that same process over a Gin HTTP API. The console is a Vite + React build, made by `npm run build` in `web/` and embedded from `internal/server/ui` at compile time; the bundle is not in the repository, and `internal/server/ui/.gitkeep` is what keeps the embed directive valid in a checkout that never built it.
 
 The shape follows the decisions in Databasus that stay useful for a single-operator tool: one process owns the work, dump bytes never land in a local staging file, engine code does not know about HTTP, and secrets are encrypted at rest. dmsx reimplements those behaviors in its own packages. Databasus under `.local/databasus` is a reference for behavior, not a tree to copy.
 

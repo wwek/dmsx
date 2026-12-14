@@ -1,6 +1,6 @@
 # dmsx console
 
-Vite + React 19 + TypeScript admin UI. `npm run build` writes into `../internal/server/ui` for Go embed.
+Vite + React 19 + TypeScript admin UI. `npm run build` writes into `../internal/server/ui` for Go embed; that directory is not tracked, apart from the placeholder that keeps the embed directive compiling.
 
 ## Layout
 

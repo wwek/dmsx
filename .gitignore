@@ -6,3 +6,8 @@
 /web/node_modules
 /web/dist
 
+
+# The console bundle is built by `npm run build` in web/, never committed. The
+# placeholder keeps //go:embed all:ui compiling in a fresh checkout.
+/internal/server/ui/*
+!/internal/server/ui/.gitkeep
