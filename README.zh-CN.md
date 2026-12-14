@@ -24,7 +24,11 @@ dmsx 会导出、删除和替换你指定数据库里的数据。归档默认只
 
 一个连接就是一个实例：在连接页点「列出库」读这个账号能访问的库，勾选要备份的库，一个连接就能覆盖多库，不用一库建一个连接。系统库（`information_schema`、`performance_schema`、`mysql`、`sys`，PostgreSQL 的 `template0` / `template1` / `postgres`，MongoDB 的 `admin` / `local` / `config`）只作为「不可选」折叠显示，不会出现在可勾选列表里，接口也会拒绝把系统库写进连接或计划。
 
-一次多库运行产出**每库一个对象 + 一个 `manifest.json`**：每个对象可以单独下载、单独恢复到另一个库名；`manifest.json` 记下每个库的对象键、字节数、SHA-256，以及这次导出前后读到的 binlog 位点（或 GTID；PostgreSQL 记 WAL LSN）。多库运行**不是跨库一致快照**：每个库各自一份快照，需要跨库一致请用单库计划。
+一次多库运行产出**每库一个对象 + 一个 `manifest.json`**：每个对象可以单独下载、单独恢复到另一个库名；`manifest.json` 记下每个库的对象键、字节数、SHA-256，以及这次导出的 binlog 位点（或 GTID；PostgreSQL 记 WAL LSN）。
+
+MySQL / MariaDB 计划把**勾选的每个库读在同一个读视图里**：先用 `FLUSH TABLES WITH READ LOCK` 挡住写入，各 worker 连接在这个窗口里各自开一致快照，锁还没放时读 binlog 位点与 GTID 集合，然后解锁。`manifest.json` 记下锁、位点与 GTID，并用一句话写明口径。没有 `RELOAD` 权限的账号拿不到锁：导出照做，视图依次打开，manifest 里的 `consistent` 为 false。MyISAM 这类非事务表不在读视图里，会逐表列名。
+
+MySQL / MariaDB 的导出**由 dmsx 自己写**，走 MySQL 协议：跑 dmsx 的机器不需要 `mysqldump`，也不需要 `mysql` 客户端；恢复就是 dmsx 执行自己写出来的脚本。`mysqldump` / `mariadb-dump` 保留为按计划的备用方式（`dumpTool: client`）。每张表在流里带行数与行摘要，打开 `verify` 的恢复会把行读回来比对，对不上就让恢复失败。详见 [docs/mysql-logical.md](docs/mysql-logical.md)。
 
 备份过程中，运行 dmsx 的机器上不会再存一份完整文件。
 
@@ -96,13 +100,13 @@ docker run -d --name dmsx \
 | 元数据仓库（repo） | 数据目录里的 SQLite（连接、计划、运行记录）。备份内容不进元数据仓库（repo） |
 | 登录 | 单人口令。哈希存在数据目录的库里，会话放在浏览器 cookie。口令不写进配置文件，也不用环境变量 |
 
-二进制运行时，本机需要有 `mysqldump`、`mariadb-dump`、`pg_dump`、`pg_basebackup`、`mongodump`。`scripts/package.sh` 打包时会下载 [gh-ost](https://github.com/github/gh-ost) 的官方发布包，校验后编进 `dist/dmsx`，并在 `dist/gh-ost` 再放一份。`pt-online-schema-change` 仍要单独安装。可以用 `DMSX_MYSQLDUMP`、`DMSX_GH_OST` 这类变量指定路径。
+二进制运行时，本机需要有 `pg_dump`、`pg_basebackup`、`mongodump`。MySQL 与 MariaDB 的逻辑备份与恢复不需要任何客户端工具：dmsx 自己走协议，`mysqldump` / `mariadb-dump` 只在计划切到备用模式时才会用到。`scripts/package.sh` 打包时会下载 [gh-ost](https://github.com/github/gh-ost) 的官方发布包，校验后编进 `dist/dmsx`，并在 `dist/gh-ost` 再放一份。`pt-online-schema-change` 仍要单独安装。可以用 `DMSX_MYSQLDUMP`、`DMSX_GH_OST` 这类变量指定路径。
 
 ## 核心技术清单
 
 ### 备份
 
-导出工具的标准输出走同一条管道：`mysqldump` / `mariadb-dump` / `pg_dump` / `pg_basebackup` / `mongodump` → 明文 SQL 再 zstd → 可选 AES-GCM → 存储。加密文件头是 `DMSXBK01`。
+导出输出走同一条管道：dmsx 自研的 MySQL 写入器，或 `mysqldump` / `mariadb-dump` / `pg_dump` / `pg_basebackup` / `mongodump` → 明文 SQL 再 zstd → 可选 AES-GCM → 存储。MySQL 写入器逐表流式输出，内存里只有一批 INSERT。加密文件头是 `DMSXBK01`。
 
 一次运行覆盖几个库就传几个对象：单库运行沿用原来的键 `backups/<连接ID>/<时刻>_<运行ID>.sql.zst`；多库运行每个对象放在 `backups/<连接ID>/<时刻>_<运行ID>/<库名>.sql.zst`，同一个前缀下再写一份 `manifest.json`。保留策略按「一次运行」整体删除：过期运行的所有对象和它的 manifest 一起删，不留孤儿对象。运行中途失败时，已经传完的对象也会被删掉，失败运行不构成恢复点。
 

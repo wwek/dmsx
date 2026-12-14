@@ -80,7 +80,7 @@ func TestMySQLMultiDatabaseScope(t *testing.T) {
 	// The connection is written the way a pre-scope client wrote one: a single
 	// database and no scope. dmsx has to read it as a scope of one.
 	database := postJSON(t, "/api/databases", map[string]any{
-		"name": "shop", "engine": "mysql", "host": "127.0.0.1", "port": 13306,
+		"name": "shop", "engine": "mysql", "host": "127.0.0.1", "port": mysqlHostPort(),
 		"username": "root", "password": "dmsx-e2e", "database": "shop", "version": "8.4",
 	})
 	databaseID := database["id"].(string)
@@ -120,7 +120,7 @@ func TestMySQLMultiDatabaseScope(t *testing.T) {
 
 	// The scope is now the three databases the multi-database run will cover.
 	putJSON(t, "/api/databases/"+databaseID, map[string]any{
-		"name": "shop", "engine": "mysql", "host": "127.0.0.1", "port": 13306,
+		"name": "shop", "engine": "mysql", "host": "127.0.0.1", "port": mysqlHostPort(),
 		"username": "root", "password": "", "database": "shop", "version": "8.4",
 		"scope": map[string]any{"databases": []string{"shop", "crm", "billing", "reports"}},
 	})
@@ -151,7 +151,16 @@ func TestMySQLMultiDatabaseScope(t *testing.T) {
 	var parsed struct {
 		RunID       string `json:"runId"`
 		Consistency string `json:"consistency"`
-		Databases   []struct {
+		Snapshot    *struct {
+			Lock       string `json:"lock"`
+			Consistent bool   `json:"consistent"`
+			Position   struct {
+				File   string `json:"file"`
+				Offset int64  `json:"offset"`
+				GTID   string `json:"gtid"`
+			} `json:"position"`
+		} `json:"snapshot"`
+		Databases []struct {
 			Database string `json:"database"`
 			Key      string `json:"key"`
 			Bytes    int64  `json:"bytes"`
@@ -173,8 +182,16 @@ func TestMySQLMultiDatabaseScope(t *testing.T) {
 	if parsed.RunID != multiRun["id"].(string) || len(parsed.Databases) != 3 {
 		t.Fatalf("manifest %+v", parsed)
 	}
-	if !strings.Contains(parsed.Consistency, "own snapshot") {
+	// One run is one read view: the databases were not read one after the
+	// other, and the manifest says which position they were read at.
+	if !strings.Contains(parsed.Consistency, "one read view") {
 		t.Fatalf("manifest consistency %q", parsed.Consistency)
+	}
+	if parsed.Snapshot == nil || !parsed.Snapshot.Consistent || parsed.Snapshot.Position.File == "" {
+		t.Fatalf("manifest snapshot %+v", parsed.Snapshot)
+	}
+	if parsed.Snapshot.Position.Offset <= 0 || parsed.Snapshot.Position.GTID == "" {
+		t.Fatalf("manifest snapshot position %+v", parsed.Snapshot.Position)
 	}
 	for _, entry := range parsed.Databases {
 		if entry.Key == "" || entry.Bytes <= 0 || len(entry.SHA256) != 64 {
@@ -207,7 +224,7 @@ func TestMySQLMultiDatabaseScope(t *testing.T) {
 	// not created.
 	mysqlExec(t, "CREATE DATABASE IF NOT EXISTS billing_restored")
 	restore := postJSON(t, "/api/backups/runs/"+multiRun["id"].(string)+"/restore", map[string]any{
-		"host": "127.0.0.1", "port": 13306, "username": "root", "password": "dmsx-e2e",
+		"host": "127.0.0.1", "port": mysqlHostPort(), "username": "root", "password": "dmsx-e2e",
 		"database": "billing_restored", "sourceDatabase": "billing", "verify": true,
 	})
 	restored := waitRestore(t, restore["id"].(string))
@@ -233,7 +250,7 @@ func TestMySQLMultiDatabaseScope(t *testing.T) {
 		mysqlScalar(t, "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='billing_restored'"))
 	// A run with several databases does not restore without being asked which.
 	if code := postStatus(t, "/api/backups/runs/"+multiRun["id"].(string)+"/restore", map[string]any{
-		"host": "127.0.0.1", "port": 13306, "username": "root", "password": "dmsx-e2e",
+		"host": "127.0.0.1", "port": mysqlHostPort(), "username": "root", "password": "dmsx-e2e",
 		"database": "billing_restored_2",
 	}); code < 400 {
 		t.Fatalf("a restore with no source database returned %d", code)
@@ -244,7 +261,7 @@ func TestMySQLMultiDatabaseScope(t *testing.T) {
 		GRANT SELECT, SHOW VIEW, LOCK TABLES, TRIGGER, EVENT ON crm.* TO 'dmsx_limited'@'%';
 		GRANT SELECT, SHOW VIEW, LOCK TABLES, TRIGGER, EVENT ON reports.* TO 'dmsx_limited'@'%'`)
 	limited := postJSON(t, "/api/databases", map[string]any{
-		"name": "limited", "engine": "mysql", "host": "127.0.0.1", "port": 13306,
+		"name": "limited", "engine": "mysql", "host": "127.0.0.1", "port": mysqlHostPort(),
 		"username": "dmsx_limited", "password": "limited-pass", "database": "crm", "version": "8.4",
 	})
 	limitedFound := postJSON(t, "/api/databases/"+limited["id"].(string)+"/discover", nil)
@@ -341,7 +358,7 @@ func TestMySQLMultiDatabaseScope(t *testing.T) {
 	}
 	mysqlExec(t, "CREATE DATABASE IF NOT EXISTS shop_restored_legacy")
 	legacyRestore := waitRestore(t, postJSON(t, "/api/backups/runs/"+againRun["id"].(string)+"/restore", map[string]any{
-		"host": "127.0.0.1", "port": 13306, "username": "root", "password": "dmsx-e2e",
+		"host": "127.0.0.1", "port": mysqlHostPort(), "username": "root", "password": "dmsx-e2e",
 		"database": "shop_restored_legacy", "verify": true,
 	})["id"].(string))
 	if legacyRestore["status"] != "success" {
@@ -360,7 +377,7 @@ func TestMySQLMultiDatabaseScope(t *testing.T) {
 
 	// A system database cannot be put into a connection or a plan over the API.
 	if code := postStatus(t, "/api/databases", map[string]any{
-		"name": "bad", "engine": "mysql", "host": "127.0.0.1", "port": 13306,
+		"name": "bad", "engine": "mysql", "host": "127.0.0.1", "port": mysqlHostPort(),
 		"username": "root", "password": "dmsx-e2e", "database": "shop",
 		"scope": map[string]any{"databases": []string{"shop", "mysql"}},
 	}); code < 400 {

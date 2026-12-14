@@ -124,7 +124,7 @@ func (h *archiveHarness) stop() {
 func (h *archiveHarness) bootstrap() (databaseID, storageID string) {
 	h.t.Helper()
 	database := postJSON(h.t, "/api/databases", map[string]any{
-		"name": "shop", "engine": "mysql", "host": "127.0.0.1", "port": 13306,
+		"name": "shop", "engine": "mysql", "host": "127.0.0.1", "port": mysqlHostPort(),
 		"username": "root", "password": "dmsx-e2e", "database": "shop", "version": "8.4",
 	})
 	storage := postJSON(h.t, "/api/storages", map[string]any{
@@ -543,7 +543,7 @@ func TestArchiveThrottlesAndStopsOnSentinel(t *testing.T) {
 	sleeper.Add(1)
 	go func() {
 		defer sleeper.Done()
-		_ = exec.Command("docker", "compose", "-f", "docker-compose.yml", "-p", "dmsx-e2e", "exec", "-T", "mysql",
+		_ = exec.Command("docker", "compose", "-f", "docker-compose.yml", "-p", e2eProject(), "exec", "-T", "mysql",
 			"mysql", "-uroot", "-pdmsx-e2e", "-e", "SELECT SLEEP(8)").Run()
 	}()
 	waitUntil(t, "the sleeping query to hold a thread", 60*time.Second, func() bool {

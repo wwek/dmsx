@@ -77,7 +77,7 @@
 
 | codec | 扩展名 | 可恢复方式 |
 | --- | --- | --- |
-| `mysql-sql` / `mariadb-sql` | `.sql.zst`（+`.enc`） | `mysql` / `mariadb` 客户端吃 stdin（`engine/mysql.go:83-96`） |
+| `mysql-sql` / `mariadb-sql` | `.sql.zst`（+`.enc`） | `mysql` / `mariadb` 客户端吃 stdin（`engine/mysql.go:83-96`）<br>**2026-12-14 起**：默认 codec 改为 `mysql-native` / `mariadb-native`（dmsx 自研写入与执行器），上面一行保留为备用模式，见第 10 节 |
 | `pg-custom` | `.dump` | `pg_restore`（先落盘，见上） |
 | `mongo-archive` | `.archive.gz` | `mongorestore --archive` |
 | `pg-base` | `.tar` | **只能下载**，不允许 pipe 回活库（`engine/engine.go:71-84`，`internal/app/jobs.go:1003-1014`） |
@@ -88,6 +88,7 @@
 **缺**：PostgreSQL / MongoDB 的恢复演练 0 覆盖；无"定时演练"产品功能（Databasus 有，见 3.2）。
 
 **恢复校验的深度**：只有对象数。`verifyRestore` 返回 `tables=N`（`internal/app/verify.go:9-25`），MySQL 查 `information_schema.tables` 计数，PG 查 `pg_tables` 计数。**不比对行数、不比对校验和**。
+（2026-12-14 起，MySQL/MariaDB 的自研恢复在 `verify` 打开时逐表比对行数与行摘要，见第 10 节。）
 
 **其它已实现能力**：保留策略三种（TIME_PERIOD / COUNT / GFS，`internal/retention/retention.go:13-19`）、单次与总量体积上限（`MaxBackupSizeMB` / `MaxTotalSizeMB`，`internal/app/model.go:124-127`）、失败重试到上限、PG 物理增量链（`backup_manifest` 侧车）、`pg_receivewal` WAL 归档、通知（Email/Telegram/Slack/Discord/Teams/Mattermost/webhook）、健康探测、审计日志。
 
@@ -467,7 +468,7 @@ M5 (演练) <──────────────────────�
 1. **gh-ost 卡在待切表**：没人放行 → 任务悬挂、gh-ost 进程长期持有 binlog 连接。→ 超时 `panic`；超时阈值可配（默认 30 分钟）；通知必须发出去。
 2. **INSTANT 快速路径被误用**：`ALTER` 里混了不支持 INSTANT 的子句 → 整条语句失败。→ 失败即回落 gh-ost，并把失败原因记进任务；连续两次回落要提示"这条 ALTER 需要重建"。
 3. **row version 上限**：MySQL 8.4 每表最多 64 个 INSTANT 行版本，超了 `ADD/DROP COLUMN` 会被拒。→ 执行前查 `TOTAL_ROW_VERSIONS`，接近上限时改用 INPLACE 并提示。
-4. **多库备份不是跨库一致快照**：用户以为"一次运行 = 一个时间点"。→ manifest 明示每库位点；UI 上写清"每库独立快照"。
+4. **多库备份不是跨库一致快照**：用户以为"一次运行 = 一个时间点"。→ manifest 明示每库位点；UI 上写清"每库独立快照"。（2026-12-14 起，MySQL/MariaDB 已改成"一个读视图"，见第 10 节；其它引擎仍是每库独立快照。）
 5. **restic 缓存吃盘**：`check --read-data` 与 `prune` 会拉数据。→ 缓存目录固定在 `DMSX_DATA` 下并设上限；`prune` 只在保留策略触发时跑。
 6. **元数据仓库单文件**：SQLite 单连接（`repo.SetMaxOpenConns(1)`，`repo.go:29`）。加了检查点/清单/锁之后写入更频繁。→ 保持"每次 put 一条 JSON"的粒度，不做长事务；锁与检查点都走同一条 `Put`。
 7. **口径漂移**：`README.zh-CN.md` 已有两处与实现不符（2.3 两条）。→ 每个里程碑结束时同步 README；文档里"支持/优化"这类词一律替换成可观测结果。
@@ -589,3 +590,18 @@ M5 (演练) <──────────────────────�
 - Archery 能力矩阵（审核/执行/备份/数据归档/gh-ost）：<https://github.com/hhyo/Archery>
 - Bytebase 定位（变更治理、RBAC、SQL 审核）：<https://github.com/bytebase/bytebase>
 - Databasus（PG 物理+逻辑、MySQL 仅逻辑、恢复验证）：<https://github.com/databasus/databasus>
+
+---
+
+## 10. 变更记录
+
+**2026-12-14 · MySQL / MariaDB 逻辑备份与恢复改为自研**
+
+- 自研写入器与恢复执行器落地，codec 为 `mysql-native` / `mariadb-native`；`mysqldump` / `mariadb-dump` 与客户端工具保留为按计划的备用模式（`dumpTool: client`）。
+- `mysql` 客户端在这条链路上不再被调用：探活、列库、目录查询、校验和、只读账号都改走 Go 驱动。
+- 跨库改为一个读视图：`FLUSH TABLES WITH READ LOCK` + 每连接 `START TRANSACTION WITH CONSISTENT SNAPSHOT` + 锁内读位点与 GTID；拿不到锁时 manifest 写 `consistent: false`。第 6.2 节风险 4（多库不是一致快照）在 MySQL/MariaDB 上关闭。
+- 恢复后逐表比对行数与行摘要（`verify` 打开时），6.2 节第 3 条"不比对行数、不比对校验和"在 MySQL/MariaDB 上关闭。
+- 细节、覆盖矩阵、许可证与复核方式见 [mysql-logical.md](mysql-logical.md)；mydumper 的行为对照与 GPL-3.0 说明见 [reference-external-tools.md](reference-external-tools.md) 第 3.1 节。
+- 未变：PostgreSQL 逻辑/物理、MongoDB、在线 DDL、归档、文件备份仍走外部工具；规划第 7 节 P1 对这几项不变。
+- 复核修正：视图改为在 `CREATE VIEW` 前写 `DROP VIEW IF EXISTS`，脚本可重复执行；恢复遇 1050 时按**失败语句自己的对象名**清理（不再用上一次 `DROP` 的记忆，否则会误删刚恢复的表）；`DROP VIEW` 撞上同名表的 1347 交给后续 1050 处理。e2e 增加「同一目标库连做两次恢复」。
+- e2e 端口与 compose 项目名可注入（`DMSX_E2E_PROJECT`、`DMSX_E2E_MYSQL_PORT`、`DMSX_E2E_MARIADB_PORT`，不设即默认），几个工作树并行跑互不抢容器与端口。

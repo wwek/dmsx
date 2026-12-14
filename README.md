@@ -24,7 +24,11 @@ Send a full database to storage you choose. Run it on a schedule, drop older cop
 
 A connection is one instance. On the connection page, "List databases" reads the databases that login can reach, and you tick the ones to back up, so one connection covers several databases instead of one connection per database. System databases (`information_schema`, `performance_schema`, `mysql`, `sys`; PostgreSQL's `template0` / `template1` / `postgres`; MongoDB's `admin` / `local` / `config`) are shown folded away as not selectable and are refused by the API as well.
 
-A run over several databases stores **one object per database plus one `manifest.json`**: every object downloads on its own and restores on its own into another database name, and the manifest records each database's object key, byte count, SHA-256 and the binlog position (or GTID; WAL LSN on PostgreSQL) read around that dump. A run over several databases is **not one cross-database snapshot**: each database is its own snapshot, so use a single-database plan when you need one point in time across them.
+A run over several databases stores **one object per database plus one `manifest.json`**: every object downloads on its own and restores on its own into another database name, and the manifest records each database's object key, byte count, SHA-256 and the binlog position (or GTID; WAL LSN on PostgreSQL).
+
+A MySQL or MariaDB plan reads **every database it covers from one read view**: `FLUSH TABLES WITH READ LOCK` stops writes while each worker connection opens a consistent snapshot, the binary log position and the GTID set are read while those views exist, and the lock is released. The manifest records the lock, the position and the GTID set, and says so in one sentence. A login without `RELOAD` cannot take the lock: the run still happens, the views are opened one after another, and `consistent` in the manifest is false. Non-transactional tables (MyISAM and the like) are outside the read view and are listed by name.
+
+MySQL and MariaDB dumps are **written by dmsx itself** through the MySQL protocol: no `mysqldump` and no `mysql` client is needed on the machine that runs dmsx, and a restore is dmsx running the script it wrote. `mysqldump` / `mariadb-dump` stay as a per-plan fallback (`dumpTool: client`). A dump of one table carries the rows and a digest of them, and a restore with `verify` reads the rows back and compares, so a restore either matches or fails. See [docs/mysql-logical.md](docs/mysql-logical.md).
 
 The machine running dmsx does not keep a second full copy of the backup on its own disk.
 
@@ -96,13 +100,13 @@ The image includes the usual database client tools. The page is published only o
 | Metadata repo | SQLite file in the data directory (connections, plans, runs). Backup bytes are not stored there |
 | Sign-in | One operator password. The hash lives in the data-directory database, and the session is a browser cookie. The password is not stored in a config file or an environment variable |
 
-A binary install needs `mysqldump`, `mariadb-dump`, `pg_dump`, `pg_basebackup` and `mongodump` on the machine. `scripts/package.sh` downloads the official [gh-ost](https://github.com/github/gh-ost) release, checks its checksum, embeds it in `dist/dmsx`, and also writes `dist/gh-ost`. `pt-online-schema-change` is still installed separately. Point at a specific binary with variables such as `DMSX_MYSQLDUMP` and `DMSX_GH_OST`.
+A binary install needs `pg_dump`, `pg_basebackup` and `mongodump` on the machine. MySQL and MariaDB logical backup and restore need no client tool: dmsx speaks the protocol itself, and `mysqldump` / `mariadb-dump` are only used by a plan switched to the client fallback mode. `scripts/package.sh` downloads the official [gh-ost](https://github.com/github/gh-ost) release, checks its checksum, embeds it in `dist/dmsx`, and also writes `dist/gh-ost`. `pt-online-schema-change` is still installed separately. Point at a specific binary with variables such as `DMSX_MYSQLDUMP` and `DMSX_GH_OST`.
 
 ## Core technical notes
 
 ### Backup
 
-Dump-tool stdout follows one pipe: `mysqldump` / `mariadb-dump` / `pg_dump` / `pg_basebackup` / `mongodump` → zstd for plain SQL → optional AES-GCM → storage. Encrypted files start with the header `DMSXBK01`.
+Dump output follows one pipe: dmsx's own MySQL writer, or `mysqldump` / `mariadb-dump` / `pg_dump` / `pg_basebackup` / `mongodump` → zstd for plain SQL → optional AES-GCM → storage. The MySQL writer streams table by table and keeps only one INSERT batch in memory. Encrypted files start with the header `DMSXBK01`.
 
 A run stores one object per database: a single-database run keeps the key `backups/<connectionID>/<stamp>_<runID>.sql.zst`, and a run over several databases puts each object under `backups/<connectionID>/<stamp>_<runID>/<database>.sql.zst` beside one `manifest.json`. Retention works on a run, so an expired run takes all of its objects and its manifest with it and leaves nothing behind. A run that fails halfway has the objects it already wrote removed, so a failed run is not a restore point. A physical PostgreSQL run stays one object.
 

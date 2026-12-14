@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -52,7 +53,7 @@ func TestMySQLBackupArchiveAndColdQuery(t *testing.T) {
 	signIn(t)
 
 	database := postJSON(t, "/api/databases", map[string]any{
-		"name": "shop", "engine": "mysql", "host": "127.0.0.1", "port": 13306,
+		"name": "shop", "engine": "mysql", "host": "127.0.0.1", "port": mysqlHostPort(),
 		"username": "root", "password": "dmsx-e2e", "database": "shop", "version": "8.4",
 	})
 	storage := postJSON(t, "/api/storages", map[string]any{
@@ -212,7 +213,7 @@ func TestMySQLOnlineDDL(t *testing.T) {
 	signIn(t)
 
 	database := postJSON(t, "/api/databases", map[string]any{
-		"name": "shop", "engine": "mysql", "host": "127.0.0.1", "port": 13306,
+		"name": "shop", "engine": "mysql", "host": "127.0.0.1", "port": mysqlHostPort(),
 		"username": "root", "password": "dmsx-e2e", "database": "shop", "version": "8.4",
 	})
 	postOK(t, "/api/databases/"+database["id"].(string)+"/test", nil)
@@ -274,7 +275,7 @@ func TestMySQLOnlineDDLCutoverOnLargeTable(t *testing.T) {
 	signIn(t)
 
 	database := postJSON(t, "/api/databases", map[string]any{
-		"name": "shop", "engine": "mysql", "host": "127.0.0.1", "port": 13306,
+		"name": "shop", "engine": "mysql", "host": "127.0.0.1", "port": mysqlHostPort(),
 		"username": "root", "password": "dmsx-e2e", "database": "shop", "version": "8.4",
 	})
 	postOK(t, "/api/databases/"+database["id"].(string)+"/test", nil)
@@ -381,7 +382,7 @@ func TestMySQLBackupRestoreRoundTrip(t *testing.T) {
 	signIn(t)
 
 	database := postJSON(t, "/api/databases", map[string]any{
-		"name": "shop", "engine": "mysql", "host": "127.0.0.1", "port": 13306,
+		"name": "shop", "engine": "mysql", "host": "127.0.0.1", "port": mysqlHostPort(),
 		"username": "root", "password": "dmsx-e2e", "database": "shop", "version": "8.4",
 	})
 	storage := postJSON(t, "/api/storages", map[string]any{
@@ -438,7 +439,7 @@ func TestMySQLBackupRestoreRoundTrip(t *testing.T) {
 
 	mysqlExec(t, "CREATE DATABASE shop_restored")
 	restore := postJSON(t, "/api/backups/runs/"+finished["id"].(string)+"/restore", map[string]any{
-		"host": "127.0.0.1", "port": 13306, "username": "root", "password": "dmsx-e2e",
+		"host": "127.0.0.1", "port": mysqlHostPort(), "username": "root", "password": "dmsx-e2e",
 		"database": "shop_restored", "verify": true,
 	})
 	restored := waitRestore(t, restore["id"].(string))
@@ -477,7 +478,7 @@ func TestMySQLBackupRestoreRoundTrip(t *testing.T) {
 	}
 	mysqlExec(t, "CREATE DATABASE shop_limited")
 	limitedRestore := postJSON(t, "/api/backups/runs/"+limitedFinished["id"].(string)+"/restore", map[string]any{
-		"host": "127.0.0.1", "port": 13306, "username": "root", "password": "dmsx-e2e",
+		"host": "127.0.0.1", "port": mysqlHostPort(), "username": "root", "password": "dmsx-e2e",
 		"database": "shop_limited", "verify": true,
 	})
 	limitedRestored := waitRestore(t, limitedRestore["id"].(string))
@@ -529,7 +530,7 @@ func TestMySQLArchiveToS3AndColdQuery(t *testing.T) {
 
 	bucket := newS3Server(t)
 	database := postJSON(t, "/api/databases", map[string]any{
-		"name": "shop", "engine": "mysql", "host": "127.0.0.1", "port": 13306,
+		"name": "shop", "engine": "mysql", "host": "127.0.0.1", "port": mysqlHostPort(),
 		"username": "root", "password": "dmsx-e2e", "database": "shop", "version": "8.4",
 	})
 	storage := postJSON(t, "/api/storages", map[string]any{
@@ -628,7 +629,7 @@ func TestMySQLArchiveToQiniuAndColdQuery(t *testing.T) {
 
 	bucket := newS3Server(t)
 	database := postJSON(t, "/api/databases", map[string]any{
-		"name": "shop", "engine": "mysql", "host": "127.0.0.1", "port": 13306,
+		"name": "shop", "engine": "mysql", "host": "127.0.0.1", "port": mysqlHostPort(),
 		"username": "root", "password": "dmsx-e2e", "database": "shop", "version": "8.4",
 	})
 	storage := postJSON(t, "/api/storages", map[string]any{
@@ -721,7 +722,7 @@ func mysqlScalar(t *testing.T, query string) string {
 	t.Helper()
 	var errOutput bytes.Buffer
 	for attempt := 0; attempt < 3; attempt++ {
-		cmd := exec.Command("docker", "compose", "-f", "docker-compose.yml", "-p", "dmsx-e2e", "exec", "-T", "mysql",
+		cmd := exec.Command("docker", "compose", "-f", "docker-compose.yml", "-p", e2eProject(), "exec", "-T", "mysql",
 			"mysql", "-uroot", "-pdmsx-e2e", "-N", "-e", query)
 		errOutput.Reset()
 		cmd.Stderr = &errOutput
@@ -750,15 +751,38 @@ func lastLine(out []byte) string {
 
 func mysqlExec(t *testing.T, query string) {
 	t.Helper()
-	cmd := exec.Command("docker", "compose", "-f", "docker-compose.yml", "-p", "dmsx-e2e", "exec", "-T", "mysql",
+	cmd := exec.Command("docker", "compose", "-f", "docker-compose.yml", "-p", e2eProject(), "exec", "-T", "mysql",
 		"mysql", "-uroot", "-pdmsx-e2e", "shop", "-e", query)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("mysql: %v\n%s", err, out)
 	}
 }
 
+// e2eProject is the compose project the suite uses. Two suites may run at the
+// same time — an agent working beside another one, for instance — so both the
+// project name and the host ports can be moved out of the way with the
+// environment. Without it nothing changes.
+func e2eProject() string {
+	if name := os.Getenv("DMSX_E2E_PROJECT"); name != "" {
+		return name
+	}
+	return "dmsx-e2e"
+}
+
+// mysqlHostPort is the host port the suite's MySQL is reachable on. The compose
+// file reads the same variable, so a suite that moved its ports still reaches
+// its own container instead of another suite's.
+func mysqlHostPort() int {
+	if value := os.Getenv("DMSX_E2E_MYSQL_PORT"); value != "" {
+		if port, err := strconv.Atoi(value); err == nil {
+			return port
+		}
+	}
+	return 13306
+}
+
 func compose(args ...string) error {
-	cmd := exec.Command("docker", append([]string{"compose", "-f", "docker-compose.yml", "-p", "dmsx-e2e"}, args...)...)
+	cmd := exec.Command("docker", append([]string{"compose", "-f", "docker-compose.yml", "-p", e2eProject()}, args...)...)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	return cmd.Run()
 }
