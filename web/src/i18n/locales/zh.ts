@@ -190,6 +190,7 @@ const zh: Messages = {
     methodLogical: '逻辑导出',
     methodPhysical: '物理流（pg_basebackup / xtrabackup）',
     physicalPgOnly: '物理备份需要 PostgreSQL 或 MySQL 实例。',
+    physicalUnavailable: '这台主机上没有物理备份要用的工具，所以只能做逻辑备份：',
     physicalMode: '物理链',
     physicalModeFull: '仅全量',
     physicalModeIncr: '全量 + 增量（PG 17+）',

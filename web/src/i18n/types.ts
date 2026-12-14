@@ -189,6 +189,7 @@ export type Messages = {
     methodLogical: string
     methodPhysical: string
     physicalPgOnly: string
+    physicalUnavailable: string
     physicalMode: string
     physicalModeFull: string
     physicalModeIncr: string

@@ -190,6 +190,7 @@ const en: Messages = {
     methodLogical: 'Logical dump',
     methodPhysical: 'Physical stream (pg_basebackup / xtrabackup)',
     physicalPgOnly: 'Physical backup needs a PostgreSQL or MySQL database.',
+    physicalUnavailable: 'Physical backup is not available on this host, so only a logical dump can run:',
     physicalMode: 'Physical chain',
     physicalModeFull: 'Full only',
     physicalModeIncr: 'Full + incremental (PG 17+)',

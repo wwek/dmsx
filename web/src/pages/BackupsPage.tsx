@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 import { api, downloadAuth, openTextAuth } from '../api'
-import type { BackupConfig, BackupRun, Database, RestoreRun, Storage, WalSegment } from '../api'
+import type { BackupConfig, BackupRun, Database, PhysicalTool, RestoreRun, Storage, WalSegment } from '../api'
 import { useI18n } from '../i18n'
 import { act, csv, formatBytes } from '../lib/format'
 
@@ -78,7 +78,29 @@ export function BackupsPage({
   }, [runs, restoreCodec])
   const physicalEngine = database.engine === 'postgresql' || database.engine === 'mysql'
   const postgresPhysical = database.engine === 'postgresql'
-  const canPhysical = physicalEngine
+  // The tool a physical backup needs is optional. Ask the host first, so the
+  // mode is offered only where it can actually run and the reason is on screen
+  // when it cannot.
+  const [physical, setPhysical] = useState<PhysicalTool | null>(null)
+  useEffect(() => {
+    if (!physicalEngine) {
+      setPhysical({ engine: database.engine, available: false, reason: t.backups.physicalPgOnly })
+      return
+    }
+    let live = true
+    api<PhysicalTool>(`/api/databases/${database.id}/physical-tools`)
+      .then((row) => {
+        if (live) setPhysical(row)
+      })
+      .catch((err: unknown) => {
+        if (live) setPhysical({ engine: database.engine, available: false, reason: String(err) })
+      })
+    return () => {
+      live = false
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [database.id, database.engine])
+  const canPhysical = physicalEngine && physical?.available === true
   const showPitr =
     postgresPhysical &&
     (configs.some((c) => c.method === 'physical') || walSegments.length > 0)
@@ -210,7 +232,12 @@ export function BackupsPage({
             </option>
           </select>
         </label>
-        {!canPhysical ? <p className="muted">{t.backups.physicalPgOnly}</p> : null}
+        {!canPhysical ? (
+          <p className="muted">
+            {physicalEngine && physical ? t.backups.physicalUnavailable : t.backups.physicalPgOnly}
+            {physical?.reason ? ` ${physical.reason}` : ''}
+          </p>
+        ) : null}
         {method === 'physical' && postgresPhysical ? (
           <>
             <label>

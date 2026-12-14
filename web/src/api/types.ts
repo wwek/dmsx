@@ -338,3 +338,12 @@ export type AuditEntry = {
   action: string
   detail?: string
 }
+
+/** What a physical backup needs on this connection's host, and why not. */
+export type PhysicalTool = {
+  engine: string
+  available: boolean
+  reason?: string
+  tool?: string
+  server?: string
+}
