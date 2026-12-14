@@ -65,6 +65,8 @@ Engines:
 
 A MySQL physical run is the whole instance in one stream, so it stores one object with no `manifest.json`: the record's `method`, `codec` (`mysql-xbstream`) and `physicalKind` (`FULL`) are what distinguish it from a logical dump of the same connection, and the stream carries xtrabackup's own `xtrabackup_checkpoints` and `xtrabackup_binlog_info` for the restore. `physicalMode` is forced to `full` and `physicalCodec` is cleared, because the pipeline does the compression and xtrabackup's increments need the parent's files on the database host. The tool's login is written on the command's stdin into a `0700` directory the remote script removes on exit, so the password is not a process argument on either machine.
 
+`GET /api/databases/:id/physical-tools` answers whether the physical mode can run for one connection. For PostgreSQL it asks the local `pg_basebackup`; for MySQL it reads the XtraBackup release on the database host and compares its series with the server's, because Percona ships one build per series. The answer carries `available`, `tool`, `server` and, when it is false, a `reason`. The console reads it when the backup page opens, and saving a physical plan runs the same probe; a host that cannot be reached is not evidence of a missing tool, so that case does not block the save.
+
 What the operator can do with a finished backup:
 
 - download it, one object per database

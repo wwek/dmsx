@@ -26,7 +26,7 @@ dmsx 会导出、删除和替换你指定数据库里的数据。归档默认只
 
 一次多库运行产出**每库一个对象 + 一个 `manifest.json`**：每个对象可以单独下载、单独恢复到另一个库名；`manifest.json` 记下每个库的对象键、字节数、SHA-256，以及这次导出前后读到的 binlog 位点（或 GTID；PostgreSQL 记 WAL LSN）。多库运行**不是跨库一致快照**：每个库各自一份快照，需要跨库一致请用单库计划。
 
-MySQL 还有第二种方式。**物理备份**在数据库所在主机上跑 Percona XtraBackup，把它 `--stream=xbstream` 的输出直接存下来：大实例按页拷贝，不用当 SQL 再读一遍。这个对象是 `mysql-xbstream`，走同一条管道压缩、可选加密。运行记录写 `method: physical`，codec 说明流里装的是什么，所以同一连接上的逻辑备份和物理备份分得开。工具必须跑在数据文件所在的主机上，所以它走连接的 SSH 设置；那台主机要装和服务器同系列的 XtraBackup，dmsx 开跑前会比对版本，不一致直接拒绝。流式备份本身没有 prepare，所以恢复时 dmsx 会执行 `xbstream -x` 和 `xtrabackup --prepare`。这个 SSH 账号要能读数据目录、也能写恢复出来的副本，所以得是 root 或 `mysql` 用户；dmsx 不替你 sudo。
+MySQL 还有第二种方式。**物理备份**在数据库所在主机上跑 Percona XtraBackup，把它 `--stream=xbstream` 的输出直接存下来：大实例按页拷贝，不用当 SQL 再读一遍。这个对象是 `mysql-xbstream`，走同一条管道压缩、可选加密。运行记录写 `method: physical`，codec 说明流里装的是什么，所以同一连接上的逻辑备份和物理备份分得开。工具必须跑在数据文件所在的主机上，所以它走连接的 SSH 设置；那台主机要装和服务器同系列的 XtraBackup，dmsx 开跑前会比对版本，不一致直接拒绝。这个方式是**可选的**，所以 dmsx 先看那台主机能不能跑：控制台打开页面时读 `GET /api/databases/:id/physical-tools`，把这种备份标成不可用并写出原因（没装 XtraBackup，或装的不是同一系列），而不是让你提交一个注定失败的任务；保存物理计划时同样会拒绝并给出原因。流式备份本身没有 prepare，所以恢复时 dmsx 会执行 `xbstream -x` 和 `xtrabackup --prepare`。这个 SSH 账号要能读数据目录、也能写恢复出来的副本，所以得是 root 或 `mysql` 用户；dmsx 不替你 sudo。
 
 物理备份是整个实例，所以恢复时填的是**数据目录**，不是库名。dmsx 在那台主机上解包并 prepare 这个目录；再给一个端口，就会在副本上临时起第二个实例（只绑回环），把每张表的 `COUNT(*)` 和 `CHECKSUM TABLE` 读回来写进恢复报告，然后把这个实例关掉。副本留在磁盘上。XtraBackup 的增量备份没有实现：prepare 增量链需要父备份的文件留在数据库主机上。
 
@@ -155,7 +155,7 @@ go test -tags e2e ./e2e
 
 推送和 pull request 会跑这两条。
 
-需要 Go 1.26。e2e 用 `e2e/docker-compose.yml` 拉起 MySQL 8.4，再做一次逻辑备份、三段式归档（暂存 → 清单 → 清除）、进程被杀后续做、回灌与历史查询。数据写在 `e2e/.local/` 下，不落到系统盘。
+需要 Go 1.26。e2e 用 `e2e/docker-compose.yml` 拉起 MySQL 8.4，再做一次逻辑备份、三段式归档（暂存 → 清单 → 清除）、进程被杀后续做、回灌与历史查询。数据写在 `e2e/.local/` 下，不落到系统盘。`e2e/mysql_physical_test.go` 另外用 `e2e/docker-compose.physical.yml` 拉起一台带 XtraBackup 8.4 与 sshd 的 MySQL 8.4：整实例物理备份 → 把流恢复到另一个数据目录 → 在副本上起实例 → 逐表比对行数与校验和，再用同一连接做逻辑备份并恢复到另一个库名。
 
 ## 致谢
 
