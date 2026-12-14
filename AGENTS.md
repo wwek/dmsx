@@ -25,10 +25,18 @@ Two things about online DDL hold regardless of how the code is arranged. The old
 - Names say what the code does. A comment is for a constraint the code cannot show.
 - The console source is `web/`. `internal/server/ui/` is its build output, not hand-written and not committed: build it with `npm run build` in `web/` whenever you need a binary that carries a console, and leave the result out of git. The tracked file there is `.gitkeep` alone, which is what keeps `//go:embed all:ui` compiling in a checkout that has never built anything.
 
+## Scratch data
+
+Every temporary file a task, test or tool creates goes under `.local/` at the repository root. `.gitignore` excludes `.local/` as a pattern without a leading slash, so it matches that directory at any depth and `e2e/.local/` is covered by the same line. This repository lives on an external disk, so scratch data on that disk does not fill the machine's internal one. The rule covers, at least:
+
+- test scratch space: `t.TempDir()`, `os.MkdirTemp`, `os.CreateTemp` and anything else that would otherwise land in the system temporary directory. Point `TMPDIR` at `.local/tmp` for a run that would otherwise use it, and prefer a directory under `.local/` over `t.TempDir()` when a test writes a lot.
+- the dmsx data directory (`DMSX_DATA`): the metadata repo, archive stop files and logs.
+- storage destinations: the directory a local storage writes and the objects a backup, archive, purge or restore produces.
+- build and packaging output: Go binaries, the console bundle (`internal/server/ui`), `web/dist`, release archives.
+- e2e disk use: its scratch directories and whatever the fixtures write.
+
+Do not write anything under `/tmp`, under the system temporary directory, or anywhere outside this repository.
+
 ## Checks
 
 For a Go change, run `go test ./...`. The `e2e` package is behind the `e2e` build tag and needs Docker. Do not start it unless the change is about a live MySQL backup, archive or cold query.
-
-Local runs keep the metadata repo and the local storage under `e2e/.local/`, which `.gitignore` already excludes. Do not put dmsx data under `/tmp`.
-
-Every file a run creates stays inside this repository. Use `.local/` at the repository root, or `e2e/.local/` for e2e scratch space; both are already excluded by `.gitignore`. The metadata repo, local storage, scratch data, build output and logs all belong there. Do not write anything under `/tmp` or outside the repository.
