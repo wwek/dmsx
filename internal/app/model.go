@@ -215,6 +215,7 @@ type BackupRun struct {
 	// which is the whole run when the scope has one database.
 	FileName   string     `json:"fileName"`
 	Codec      string     `json:"codec"`
+	Method     string     `json:"method,omitempty"` // logical | physical
 	Encrypted  bool       `json:"encrypted"`
 	Bytes      int64      `json:"bytes"`
 	SHA256     string     `json:"sha256"`
@@ -276,6 +277,7 @@ type RunManifest struct {
 	DatabaseID  string             `json:"databaseId"`
 	Instance    string             `json:"instance"`
 	Engine      string             `json:"engine"`
+	Method      string             `json:"method,omitempty"` // logical | physical
 	Encrypted   bool               `json:"encrypted"`
 	StartedAt   time.Time          `json:"startedAt"`
 	FinishedAt  *time.Time         `json:"finishedAt,omitempty"`
@@ -309,6 +311,14 @@ type RestoreTarget struct {
 	Parallel int `json:"parallel,omitempty"`
 	// Verify runs a post-restore probe and records a short report.
 	Verify bool `json:"verify,omitempty"`
+	// DataDir is where a MySQL physical backup is unpacked. A physical backup
+	// is the whole instance, so it is restored into a directory, not into a
+	// database name. Port above then starts a second server on that copy so
+	// dmsx can read it back; that server is stopped when the check ends.
+	DataDir string `json:"dataDir,omitempty"`
+	// SSH runs the restore commands on the host that holds DataDir. Nil means
+	// dmsx runs them itself.
+	SSH *SSH `json:"ssh,omitempty"`
 }
 
 type RestoreRun struct {

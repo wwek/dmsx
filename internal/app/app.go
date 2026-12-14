@@ -511,7 +511,11 @@ func (a *App) store(ctx context.Context, id string) (storage.Store, Storage, err
 func (a *App) source(ctx context.Context, db Database, physical bool) (engine.Source, func(), error) {
 	host, port := db.Host, db.Port
 	release := func() {}
-	if db.SSH != nil && db.SSH.Host != "" {
+	// A physical MySQL backup runs xtrabackup on the database host, so that
+	// host is where the stream starts. Forwarding its port would be pointless
+	// and, on a host that reaches the server only over a socket, wrong.
+	onServer := physical && db.Engine == engine.MySQL
+	if !onServer && db.SSH != nil && db.SSH.Host != "" {
 		tunnelCtx, cancel := context.WithCancel(ctx)
 		addr, err := dialSSH(tunnelCtx, *db.SSH, db.Host, db.Port)
 		if err != nil {
@@ -526,7 +530,7 @@ func (a *App) source(ctx context.Context, db Database, physical bool) (engine.So
 			return engine.Source{}, nil, errSplit
 		}
 	}
-	return engine.Source{
+	src := engine.Source{
 		Engine:          db.Engine,
 		Host:            host,
 		Port:            port,
@@ -538,7 +542,12 @@ func (a *App) source(ctx context.Context, db Database, physical bool) (engine.So
 		IncludeTriggers: db.IncludeTriggers,
 		IncludeEvents:   db.IncludeEvents,
 		Physical:        physical,
-	}, release, nil
+	}
+	if onServer && db.SSH != nil && db.SSH.Host != "" {
+		src.Remote = sshRemote{spec: tunnelSpec(*db.SSH)}
+		src.RemoteUser = db.SSH.User
+	}
+	return src, release, nil
 }
 
 func (d Database) Public() Database {
