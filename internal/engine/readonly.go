@@ -63,26 +63,34 @@ func newBackupUser() (BackupUser, error) {
 	return BackupUser{Username: "dmsx_ro_" + hex.EncodeToString(suffix[:]), Password: string(password)}, nil
 }
 
+// mysqlBackupUserStatements is the login a logical backup runs as. RELOAD is
+// on the list because a run that covers several databases holds FLUSH TABLES
+// WITH READ LOCK while its worker snapshots start; without it every database
+// is read from its own read view and the run says so in its manifest. TRIGGER
+// and EVENT are what SHOW CREATE TRIGGER and SHOW CREATE EVENT need.
+func mysqlBackupUserStatements(username, password, database string) []string {
+	return []string{
+		fmt.Sprintf("CREATE USER '%s'@'%%' IDENTIFIED BY '%s'", username, password),
+		fmt.Sprintf("GRANT SELECT, SHOW VIEW, LOCK TABLES, TRIGGER, EVENT, RELOAD ON %s.* TO '%s'@'%%'",
+			quoteMySQLIdent(database), username),
+	}
+}
+
 func createMySQLUser(ctx context.Context, src Source, user BackupUser) error {
 	if strings.ContainsAny(src.Database, "`'\\") {
 		return fmt.Errorf("database name must be a plain identifier")
 	}
-	bin := "mysql"
-	maria := src.Engine == MariaDB
-	if maria {
-		bin = "mariadb"
-	}
-	cnf, err := writeMyCNF(src, maria)
+	session, err := openMySQLSession(ctx, src)
 	if err != nil {
 		return err
 	}
-	defer cnf.remove()
-	statements := fmt.Sprintf("CREATE USER '%s'@'%%' IDENTIFIED BY '%s';\n"+
-		"GRANT SELECT, SHOW VIEW, LOCK TABLES, TRIGGER, EVENT ON `%s`.* TO '%s'@'%%';\n"+
-		"FLUSH PRIVILEGES;\n",
-		user.Username, user.Password, src.Database, user.Username)
-	args := append([]string{cnf.arg()}, myClientArgs(ctx, bin, maria)...)
-	return run(ctx, bin, args, nil, strings.NewReader(statements), io.Discard)
+	defer session.Close()
+	for _, statement := range mysqlBackupUserStatements(user.Username, user.Password, src.Database) {
+		if err := session.Exec(ctx, statement); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func createPostgresRole(ctx context.Context, src Source, user BackupUser, replication bool) error {

@@ -40,22 +40,31 @@ func read(t *testing.T, path string) string {
 	return string(body)
 }
 
-func TestMySQLBackupUserGoesThroughStdin(t *testing.T) {
-	argsPath, stdinPath := fakeTool(t, "mysql")
-	src := Source{Engine: MySQL, Host: "db", Port: 3306, User: "root", Password: "rootpw", Database: "shop"}
-	user, err := CreateBackupUser(context.Background(), src, false)
+// The backup login is created over the driver, so what is worth checking is
+// the grant list itself: every privilege a logical dump and its read view need,
+// and nothing that lets the login change data.
+func TestMySQLBackupUserStatements(t *testing.T) {
+	user, err := newBackupUser()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !strings.HasPrefix(user.Username, "dmsx_ro_") || len(user.Password) != 32 {
 		t.Fatalf("user %+v", user)
 	}
-	args, sql := read(t, argsPath), read(t, stdinPath)
-	if strings.Contains(args, user.Password) || strings.Contains(args, "rootpw") {
-		t.Fatalf("password in arguments: %s", args)
+	statements := strings.Join(mysqlBackupUserStatements(user.Username, user.Password, "shop"), "\n")
+	for _, want := range []string{
+		"CREATE USER '" + user.Username + "'@'%' IDENTIFIED BY '" + user.Password + "'",
+		"GRANT SELECT, SHOW VIEW, LOCK TABLES, TRIGGER, EVENT, RELOAD ON `shop`.* TO '" + user.Username + "'@'%'",
+	} {
+		if !strings.Contains(statements, want) {
+			t.Fatalf("statements do not hold %q:\n%s", want, statements)
+		}
 	}
-	if !strings.Contains(sql, "GRANT SELECT, SHOW VIEW, LOCK TABLES, TRIGGER, EVENT ON `shop`.*") {
-		t.Fatalf("sql %s", sql)
+	// The account backs up; it must not be able to write.
+	for _, forbidden := range []string{"INSERT", "UPDATE", "DELETE", "ALL PRIVILEGES", "GRANT OPTION"} {
+		if strings.Contains(statements, forbidden) {
+			t.Fatalf("the backup login can %s:\n%s", forbidden, statements)
+		}
 	}
 }
 
