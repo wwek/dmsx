@@ -189,8 +189,8 @@ func TestMySQLPhysicalBackupAndRestore(t *testing.T) {
 	if logicalDone["status"] != "success" {
 		t.Fatalf("logical backup failed: %v", logicalDone["error"])
 	}
-	if logicalDone["codec"] != "mysql-sql" {
-		t.Fatalf("logical codec is %v, want mysql-sql", logicalDone["codec"])
+	if logicalDone["codec"] != "mysql-native" {
+		t.Fatalf("logical codec is %v, want mysql-native", logicalDone["codec"])
 	}
 	copyRun := postJSON(t, "/api/backups/runs/"+logicalDone["id"].(string)+"/restore", map[string]any{
 		"host": "127.0.0.1", "port": physicalMySQLPort(), "username": "root", "password": "dmsx-e2e",

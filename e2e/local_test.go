@@ -13,6 +13,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"dmsx/internal/scratch"
 )
 
 // Every file a test creates stays inside the checkout, under e2e/.local, which
@@ -47,6 +49,9 @@ func TestMain(m *testing.M) {
 		fmt.Fprintf(os.Stderr, "setting TMPDIR: %v\n", err)
 		os.Exit(1)
 	}
+	// Tests that call the engine directly rather than a started server still
+	// write their short-lived files under e2e/.local.
+	scratch.Use(filepath.Join(root, "e2e", ".local", "scratch"))
 	os.Exit(m.Run())
 }
 
