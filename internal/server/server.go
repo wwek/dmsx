@@ -66,6 +66,13 @@ func registerAPI(r gin.IRoutes, application *app.App) {
 	// discover lists the databases the stored login can reach. The install's
 	// system databases come back on a separate list the console never offers
 	// for selection.
+	// physical-tools says whether the host of this connection can run the tool
+	// a physical backup needs. The console asks before it offers that mode, so
+	// a missing xtrabackup reads as "not available here", not as a failed run.
+	r.GET("/api/databases/:id/physical-tools", func(c *gin.Context) {
+		row, err := application.PhysicalTools(c.Request.Context(), c.Param("id"))
+		respond(c, row, err)
+	})
 	r.POST("/api/databases/:id/discover", func(c *gin.Context) {
 		found, err := application.DiscoverDatabases(c.Request.Context(), c.Param("id"))
 		respond(c, found, err)

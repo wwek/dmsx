@@ -173,6 +173,13 @@ func (a *App) validateConfig(ctx context.Context, in *BackupConfig) error {
 			// WAL archiving is pg_receivewal. A MySQL plan keeps no binlog
 			// copy, so the switch is cleared rather than silently ignored.
 			in.WalEnabled = false
+			// xtrabackup is optional. A plan whose host cannot run it is
+			// refused here, where the operator can see the reason, instead of
+			// at the first scheduled run. An unreachable host is not a
+			// verdict, so only a completed probe stops the save.
+			if probe, probeErr := a.physicalTools(ctx, db); probeErr == nil && !probe.Available {
+				return fmt.Errorf("physical backup is not available for this connection: %s", probe.Reason)
+			}
 		} else {
 			switch in.PhysicalMode {
 			case "", "full", "full_incr":
