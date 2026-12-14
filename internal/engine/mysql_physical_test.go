@@ -259,3 +259,57 @@ func TestPhysicalServerPathsAreReadOnTheDatabaseHost(t *testing.T) {
 		t.Fatalf("the login did not travel on stdin: %q", remote.stdins)
 	}
 }
+
+// The mode is optional, so a host without the tool and a host with the wrong
+// series have to read differently: one says what to install, the other says
+// which release to install.
+func TestXtrabackupProbeSeparatesAMissingToolFromAnotherSeries(t *testing.T) {
+	cases := []struct {
+		name      string
+		output    string
+		runErr    error
+		server    string
+		available bool
+		reason    string
+		tool      string
+	}{
+		{
+			name:   "missing",
+			output: "sh: 1: xtrabackup: not found\n",
+			runErr: io.ErrUnexpectedEOF,
+			server: "8.4.13",
+			reason: "not installed",
+		},
+		{
+			name:   "another series",
+			output: "xtrabackup version 8.0.35-34 based on MySQL server 8.0.35 Linux (x86_64)\n",
+			server: "8.4.13",
+			reason: "xtrabackup 8.0 but the server is 8.4.13",
+			tool:   "8.0",
+		},
+		{
+			name:      "matching",
+			output:    "xtrabackup version 8.4.0-8 based on MySQL server 8.4.0 Linux (aarch64)\n",
+			server:    "8.4.13",
+			available: true,
+			tool:      "8.4",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			probe := readXtrabackupVersion(c.output, c.runErr, c.server)
+			if probe.Available != c.available {
+				t.Fatalf("available is %v, want %v (reason %q)", probe.Available, c.available, probe.Reason)
+			}
+			if !strings.Contains(probe.Reason, c.reason) {
+				t.Fatalf("reason is %q, want it to carry %q", probe.Reason, c.reason)
+			}
+			if probe.Tool != c.tool {
+				t.Fatalf("tool is %q, want %q", probe.Tool, c.tool)
+			}
+			if probe.Server != "8.4" {
+				t.Fatalf("server series is %q", probe.Server)
+			}
+		})
+	}
+}
