@@ -28,6 +28,10 @@ A run over several databases stores **one object per database plus one `manifest
 
 The machine running dmsx does not keep a second full copy of the backup on its own disk.
 
+### Back up files
+
+Snapshot directories on the machine that runs dmsx into the same storage destinations, with [restic](https://restic.net). A snapshot reads the files where they are and writes only what the repository does not hold yet, so the machine keeps no copy of the data and a second run over an unchanged tree adds nothing. Progress comes from restic's JSON stream: files done, bytes done, and the file being read. A plan runs on a schedule, keeps a number of snapshots by its retention policy, and reports what a retention run would remove before anything is removed. A check verifies the repository, and reading back a share of the stored data is what catches a chunk that is present but cannot be decrypted. A restore writes into a new directory, can take only some paths, and verifies every restored file against the repository when asked.
+
 ### Archive old rows
 
 Move old rows of one table to archive storage, using a condition such as time. An archive runs in three stages: **stage → manifest → purge**.
@@ -89,6 +93,7 @@ The image includes the usual database client tools. The page is published only o
 | Item | Scope |
 | --- | --- |
 | Databases | MySQL, MariaDB, PostgreSQL (logical and physical), MongoDB |
+| Files | directories on the machine that runs dmsx; restic 0.17 or newer, which a packaged build carries |
 | Storage | S3, Qiniu, a local directory, SFTP, FTP, Azure Blob, Google Drive, SMB, rclone |
 | Jobs | Scheduled backup, multi-database selection, retention, per-database restore, single-table archive (stage/manifest/purge), archive restore, history lookup, online schema change |
 | Page | `127.0.0.1:8080` by default, override with `DMSX_ADDR` |
@@ -96,7 +101,7 @@ The image includes the usual database client tools. The page is published only o
 | Metadata repo | SQLite file in the data directory (connections, plans, runs). Backup bytes are not stored there |
 | Sign-in | One operator password. The hash lives in the data-directory database, and the session is a browser cookie. The password is not stored in a config file or an environment variable |
 
-A binary install needs `mysqldump`, `mariadb-dump`, `pg_dump`, `pg_basebackup` and `mongodump` on the machine. `scripts/package.sh` downloads the official [gh-ost](https://github.com/github/gh-ost) release, checks its checksum, embeds it in `dist/dmsx`, and also writes `dist/gh-ost`. `pt-online-schema-change` is still installed separately. Point at a specific binary with variables such as `DMSX_MYSQLDUMP` and `DMSX_GH_OST`.
+A binary install needs `mysqldump`, `mariadb-dump`, `pg_dump`, `pg_basebackup` and `mongodump` on the machine. `scripts/package.sh` downloads the official [gh-ost](https://github.com/github/gh-ost) and [restic](https://github.com/restic/restic) releases, checks both against their `SHA256SUMS`, embeds both in `dist/dmsx`, and also writes `dist/gh-ost` and `dist/restic`. A release therefore needs nothing installed for online DDL or file snapshots; a build from source needs both on the machine, or `DMSX_GH_OST` and `DMSX_RESTIC` pointing at them. `pt-online-schema-change` is still installed separately. Point at other specific binaries with variables such as `DMSX_MYSQLDUMP`.
 
 ## Core technical notes
 
@@ -106,7 +111,19 @@ Dump-tool stdout follows one pipe: `mysqldump` / `mariadb-dump` / `pg_dump` / `p
 
 A run stores one object per database: a single-database run keeps the key `backups/<connectionID>/<stamp>_<runID>.sql.zst`, and a run over several databases puts each object under `backups/<connectionID>/<stamp>_<runID>/<database>.sql.zst` beside one `manifest.json`. Retention works on a run, so an expired run takes all of its objects and its manifest with it and leaves nothing behind. A run that fails halfway has the objects it already wrote removed, so a failed run is not a restore point. A physical PostgreSQL run stays one object.
 
+A PostgreSQL logical restore reads the stored dump twice instead of writing it to a file: once with `pg_restore -l` to build the object list that drops extensions and user mappings, once to load it with `-L`, which reads the archive from standard input. `-j` is the one case that needs a seekable archive, so that restore stages the dump under `DMSX_DATA/.staging` after checking the free space, and removes it when the load ends.
+
 S3 and Qiniu keep a single 16 MiB part in flight, roll to the next object at 1000 parts, and write the manifest last. PostgreSQL physical backup is `pg_basebackup --pgdata=- --format=tar`, with an optional reconstructed `backup_manifest` sidecar for PG 17+ incremental chains and optional `pg_receivewal` segment upload. Passwords go into a mode `0600` client file, not onto the process arguments. SSH is a local port forward. A plan that has never run is due immediately.
+
+### File snapshots
+
+A file plan owns one restic repository inside its storage destination, at `dmsx-files/<planID>`, so one plan's retention cannot forget another plan's snapshots. The repository password is generated when the plan is saved, or supplied to open a repository that already exists. It is sealed with `master.key` and handed to restic as `RESTIC_PASSWORD_FILE` pointing at a mode `0600` file under `DMSX_DATA/.staging`; it never reaches an argument, so the process list cannot show it, and the file is removed when the call ends.
+
+A backup is `restic backup --json --no-cache`. The cache is off for a backup because reading the source and writing the repository needs none, and the data directory then does not grow while one runs. Checks and restores use `<DMSX_DATA>/cache/restic`, which dmsx trims to 512 MiB by deleting the oldest files, because restic has no cache limit of its own. Every short-lived file — the restic password file, the MySQL and PostgreSQL client credential files, the gh-ost work directory, and an archive staged for a parallel restore — is created under `DMSX_DATA/.staging` and removed with the call that needed it. A release carries restic: the binary is embedded at package time, and the first run unpacks it under `DMSX_DATA/.staging/tools` as a file named after its checksum and runs that copy, so the machine needs nothing installed. restic is looked for at `DMSX_RESTIC`, then the embedded copy, then a `restic` beside the executable, then `PATH`. `GET /api/files/tool` answers whether this machine can take a file snapshot; when it cannot, `available` is `false` and `reason` names what is missing.
+
+A plan reads directories on the machine that runs dmsx. A directory on another host has to be mounted there first.
+
+Retention becomes restic's own flags: `COUNT` → `--keep-last`, `TIME_PERIOD` → `--keep-within` in days, `GFS` → `--keep-hourly`, `--keep-daily`, `--keep-weekly`, `--keep-monthly`, `--keep-yearly`. Nothing is forgotten automatically unless the plan sets `autoForget`; asking through the page runs the same policy as a dry run first, and `prune` — the step that gives the space back and cannot be undone — is a separate switch. A `FOREVER` policy keeps everything and has nothing to forget.
 
 ### Archive and history lookup
 
@@ -143,15 +160,15 @@ Running from source and running tests belong here. Day-to-day use is the binary 
 ```bash
 cd web && npm install && npm run build && cd ..
 go run ./cmd/dmsx
-go test ./...
-go test -tags e2e ./e2e
+TMPDIR=$PWD/.local/tmp go test ./...
+TMPDIR=$PWD/.local/tmp go test -tags e2e ./e2e
 ```
 
 The console lives in `web/` (Vite + React 19 + TypeScript, zh/en). `npm run build` writes into `internal/server/ui`, and `go build` embeds whatever is there. The bundle is not in the repository: a checkout that has never built the console still compiles and serves an explanation at `/`, because `internal/server/ui/.gitkeep` keeps the embed directive valid. Build the console before you package a release, or the binary ships without one. The HTTP API uses Gin.
 
 GitHub Actions runs both on push and pull request.
 
-Go 1.26 is required. The e2e test starts MySQL 8.4 with `e2e/docker-compose.yml`, then runs a logical backup, a three-stage archive (stage → manifest → purge), a pass killed and resumed, a restore of the archived rows, and a history lookup. Its data stays under `e2e/.local/`, not on the system disk.
+Go 1.26 is required. The e2e tests start MySQL 8.4 and PostgreSQL 16 with `e2e/docker-compose.yml`, then run a logical backup, a three-stage archive (stage → manifest → purge), a pass killed and resumed, a restore of the archived rows, a history lookup, a file snapshot and a PostgreSQL restore. They need `restic` and the PostgreSQL client tools (`DMSX_PG_BIN` names a directory that holds them); the file and PostgreSQL cases skip when those tools are missing. Every file a test creates stays under `e2e/.local`, which git excludes.
 
 ## Thanks
 

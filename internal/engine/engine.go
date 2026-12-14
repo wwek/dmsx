@@ -31,6 +31,9 @@ type Source struct {
 	IncrementalManifest string // local path to parent backup_manifest for PG 17+
 	SystemID            uint64
 	Parallel            int
+	// ArchiveBytes is the stored size of the dump being restored. A restore
+	// that has to stage the archive checks the free space against it.
+	ArchiveBytes int64
 }
 
 type Format struct {
@@ -68,18 +71,42 @@ func Dump(ctx context.Context, src Source, output io.Writer) (Format, error) {
 	}
 }
 
-func Restore(ctx context.Context, src Source, format Format, input io.Reader) error {
+// OpenStream opens a fresh reader over a stored dump. A restore that needs the
+// table of contents before it can load asks twice; the stored object is read
+// again rather than copied to a local file.
+type OpenStream func() (io.ReadCloser, error)
+
+// RestoreStats says how a restore read the dump. Streamed is false only when
+// the tool demanded a seekable archive and the dump had to be staged first.
+type RestoreStats struct {
+	Streamed    bool
+	StagedBytes int64
+	// StagingDir is where the archive was staged, for a restore that needed
+	// one. It is removed before Restore returns; the record keeps the path so
+	// an operator can see where the bytes went.
+	StagingDir string
+}
+
+func Restore(ctx context.Context, src Source, format Format, open OpenStream) (RestoreStats, error) {
 	switch format.Name {
-	case "mysql-sql":
-		return restoreMySQL(ctx, src, input, false)
-	case "mariadb-sql":
-		return restoreMySQL(ctx, src, input, true)
+	case "mysql-sql", "mariadb-sql":
+		body, err := open()
+		if err != nil {
+			return RestoreStats{}, err
+		}
+		defer body.Close()
+		return RestoreStats{Streamed: true}, restoreMySQL(ctx, src, body, format.Name == "mariadb-sql")
 	case "pg-custom":
-		return restorePostgres(ctx, src, input)
+		return restorePostgres(ctx, src, open)
 	case "mongo-archive":
-		return restoreMongo(ctx, src, input)
+		body, err := open()
+		if err != nil {
+			return RestoreStats{}, err
+		}
+		defer body.Close()
+		return RestoreStats{Streamed: true}, restoreMongo(ctx, src, body)
 	default:
-		return fmt.Errorf("format %q is restored by downloading the stream, not by piping it back", format.Name)
+		return RestoreStats{}, fmt.Errorf("format %q is restored by downloading the stream, not by piping it back", format.Name)
 	}
 }
 

@@ -47,6 +47,34 @@ var qiniuEndpoints = map[string]string{
 	"ap-southeast-1": "s3-ap-southeast-1.qiniucs.com",
 }
 
+// S3SettingsFor returns the S3 settings of a storage row whose type speaks the
+// S3 API, with the endpoint and region that type implies. A restic repository
+// over the same storage needs exactly these fields.
+func S3SettingsFor(kind string, raw json.RawMessage) (S3Settings, error) {
+	prepared := raw
+	switch strings.ToUpper(kind) {
+	case TypeS3, TypeQiniu:
+	case TypeGCS:
+		prepared = defaultGCS(raw)
+	case TypeOSS:
+		prepared = defaultOSS(raw)
+	default:
+		return S3Settings{}, fmt.Errorf("%s storage is not S3-compatible", kind)
+	}
+	var settings S3Settings
+	if err := json.Unmarshal(prepared, &settings); err != nil {
+		return S3Settings{}, err
+	}
+	if strings.EqualFold(kind, TypeQiniu) && settings.Endpoint == "" {
+		endpoint, ok := qiniuEndpoints[settings.Region]
+		if !ok {
+			return S3Settings{}, fmt.Errorf("qiniu region %q is not known; set endpoint", settings.Region)
+		}
+		settings.Endpoint = "https://" + endpoint
+	}
+	return settings, nil
+}
+
 func defaultGCS(raw json.RawMessage) json.RawMessage {
 	var settings S3Settings
 	if err := json.Unmarshal(raw, &settings); err != nil {

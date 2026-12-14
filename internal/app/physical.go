@@ -15,6 +15,7 @@ import (
 
 	"dmsx/internal/backup"
 	"dmsx/internal/engine"
+	"dmsx/internal/scratch"
 	"dmsx/internal/storage"
 	"dmsx/internal/streamcrypt"
 )
@@ -100,11 +101,10 @@ func (a *App) downloadManifest(ctx context.Context, parent BackupRun) (string, f
 		}
 	}
 
-	dir, err := os.MkdirTemp("", "dmsx-manifest-*")
+	dir, cleanup, err := scratch.Dir("manifest")
 	if err != nil {
 		return "", func() {}, err
 	}
-	cleanup := func() { _ = os.RemoveAll(dir) }
 	path := filepath.Join(dir, "backup_manifest")
 	out, err := os.Create(path)
 	if err != nil {

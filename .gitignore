@@ -3,6 +3,7 @@
 /bin/
 /dist/
 /internal/onlineddl/gh-ost
+/internal/filebackup/restic
 /web/node_modules
 /web/dist
 

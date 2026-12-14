@@ -8,6 +8,8 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+
+	"dmsx/internal/scratch"
 )
 
 //go:embed gh-ost
@@ -15,12 +17,8 @@ var ghOstBinary []byte
 
 func bundledGhOst() (string, error) {
 	sum := sha256.Sum256(ghOstBinary)
-	dir, err := os.UserCacheDir()
+	dir, err := scratch.Tools()
 	if err != nil {
-		dir = os.TempDir()
-	}
-	dir = filepath.Join(dir, "dmsx")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}
 	path := filepath.Join(dir, "gh-ost-"+hex.EncodeToString(sum[:8]))

@@ -154,6 +154,29 @@
 
 判断依据：这是"物理备份也流式"的成熟答案；本轮不做，是因为 MySQL 物理备份的恢复路径（prepare + 拷回数据目录）与 dmsx 现有的"恢复到另一个库"模型完全不同，属于独立里程碑。
 
+### 3.2.1 pg_restore（PostgreSQL 逻辑恢复，流式依据）
+
+| 项 | 内容 |
+| --- | --- |
+| 定位 | 把 custom / directory / tar 格式的 dump 加载进库；本地恢复路径的唯一引擎 |
+| 来源 | <https://www.postgresql.org/docs/16/app-pgrestore.html>（另在 16.2 客户端实测，见下） |
+| 在 dmsx 的落点 | `internal/engine/postgres.go` 的 `restorePostgres` |
+
+官方文档事实：
+
+1. **归档默认从标准输入读**：命令行不给文件名时 `pg_restore` 读 stdin——这就是"DMSX 不落中间文件"能成立的官方前提。
+2. `-l` / `--list` 只打印归档目录（TOC），文件在此一处改成列表格式；**只读归档，不连数据库**。
+3. `-L` / `--use-list` 只约束"从目录里挑哪些条目加载"，清单是一个**普通文本文件**（自身极小），与归档是不是文件无关。
+4. `-j` / `--jobs` 要求输入是**可 seek 的常规文件**，且不能与 `--single-transaction` 同用——所以并行恢复必须先把归档落成真实文件。
+5. `--exit-on-error` 才会在首个 SQL 错误处中止；默认继续并汇总错误数。
+
+实测补充（Postgres.app 16.2 客户端 + `postgres:16-alpine` 服务端）：
+
+1. `pg_restore -l` 的输入可以就是管道过来的归档，TOC 输出在 stdout —— 因此"读目录"这一遍也不需要落盘。
+2. `pg_restore -L <清单>` 可以从 stdin 接收归档并正常加载，`-L` 指向的清单是独立小文件；两者不冲突。
+3. 由此 dmsx 的取法是：**打开存储对象两次**（第一遍 `-l` 取 TOC → 过滤掉 extension / user mapping → 第二遍 `-L` 从 stdin 加载）。代价是远端存储多读一遍，换来 `DMSX_DATA` 下零字节归档落盘。
+4. `-j>1` 是唯一例外：此时把归档暂存到 `DMSX_DATA/.staging/pgrestore-*`，先做 `freeSpace` 检查再拷，加载结束即删（e2e A3-7 有前后目录存在性对比）。
+
 ### 3.3 MySQL 8.4 在线 DDL（官方手册 17.12.1）
 
 | 项 | 内容 |
@@ -198,6 +221,23 @@
 7. 平台细节：Windows 有 VSS 选项；不改动文件的 metadata 也会进快照。
 
 判断依据：这四条（内建去重/增量、`--stdin-from-command` 传递退出码、退出码 1 vs 3、失败不产生半快照）构成 4.3 节选 restic 的完整理由。
+
+### 4.1.1 restic 0.20.0 实测复核（实现依赖的行为，逐条跑过）
+
+文档没写、但代码必须依赖的行为，用 0.20.0 darwin/arm64 官方二进制逐条跑过：
+
+| 行为 | 实测结果 | 代码落点 |
+| --- | --- | --- |
+| 仓库不存在时的退出码 | `restic cat config` 退出 **10**（区别于 1 的致命错误） | `internal/filebackup` 的 `Exists` 用退出码 10 判定"仓库未初始化"，据此决定是否自动 init |
+| `backup --json` 的输出形态 | 行分隔 JSON：若干 `{"message_type":"status",...}`，最后一条 `{"message_type":"summary","snapshot_id":"..."}` | `backup.go` 逐行解状态与摘要，摘要里取快照 ID |
+| 部分失败的表示 | 退出 **3**，且 `summary` 里 `exit_error` 带 `code`；快照**已创建** | 记为 `partial`，不当 success 也不当 failed |
+| 被 SIGINT 打断 | 退出 **130**，快照数不变（不留半份） | `StartFileBackup` 记 failed 并记退出码（e2e A3-8） |
+| `forget --json` | 单个 JSON **数组**文档；`--prune` 时再追加一条 summary 文档 | `repository.go` 先解数组，再按需读 summary 拿回收字节 |
+| `restore --verify` | 0.17.0 起可用，恢复后重读比对内容 | `MinVersion = 0.17.0` 的由来（低于此版本明确报错，不静默降级） |
+| 仓库内 pack 文件 | 权限 `0444`、文件名即哈希；损坏后再删需先 `chmod 644` | 只读仓库语义的旁证：A3-3 的损坏注入脚本要显式提权 |
+| 缓存 | `--no-cache` 可用于备份；`CACHE_DIR` 环境变量可改缓存位置 | 备份带 `--no-cache`；check/restore/diff 用 `<DMSX_DATA>/cache/restic` 并由 `TrimCache` 限 512 MiB |
+
+判断依据：这几条是"退出码不能混用、状态要能从机器可读输出里取、缓存与临时落点要有上限"的实现依据；文档只讲了语义，具体码值与输出形态以实测为准。
 
 ### 4.2 kopia（备选）
 
@@ -317,6 +357,7 @@
 1. **gh-ost**：`gh-ost --help | grep -E 'postpone|ok-to-drop|revert|replica-server-id|instant'`；再对照上面三个 doc 文件。特别确认 `--postpone-cut-over-flag-file` 与 `unpostpone` 是否仍在。
 2. **pt-osc / pt-archiver**：`pt-online-schema-change --help | grep -E 'drop-old-table|preserve-triggers|history'`、`pt-archiver --help | grep -E 'sentinel|run-time|max-lag|sleep-coef'`。注意默认值只能从文档读（`--help` 不一定印默认值）。
 3. **MySQL 版本相关**：在目标实例上查 `SELECT VERSION()`；INSTANT 的默认算法与 row version 上限随版本变化（8.4 → 64；9.1 → 255）。查 `SELECT NAME, TOTAL_ROW_VERSIONS FROM INFORMATION_SCHEMA.INNODB_TABLES` 确认余量。
-4. **restic**：`restic version`；`restic backup --help | grep -E 'stdin-from-command|stdin-filename'`；退出码见文档 "Exit status codes"。
-5. **平台类**：直接看上游 README 的功能表/Key Features 是否变化。这类项目的功能面半年就会变，引用时**带上取用日期**。
-6. 每次复核完，回来更新本文的"取用日期"和各条事实；不要只在会话里说一句"仍然有效"。
+4. **restic**：`restic version`；`restic backup --help | grep -E 'stdin-from-command|stdin-filename'`；退出码见文档 "Exit status codes"。4.1.1 表里那几条要重跑才能确认：`restic cat config` 对空路径的退出码（10）、`backup --json` 的行形态、`forget --json` 的数组形态。
+5. **pg_restore**：`pg_restore --version`（并行恢复要求服务端版本 ≥ 客户端 dump 版本）；`pg_restore --help | grep -E 'use-list|jobs|exit-on-error'`；能否"归档走 stdin"只在 3.2.1 那三条实测里成立，升级后要重跑 e2e `TestPostgresLogicalRestoreStreams`。
+6. **平台类**：直接看上游 README 的功能表/Key Features 是否变化。这类项目的功能面半年就会变，引用时**带上取用日期**。
+7. 每次复核完，回来更新本文的"取用日期"和各条事实；不要只在会话里说一句"仍然有效"。

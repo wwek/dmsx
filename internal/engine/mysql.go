@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"dmsx/internal/scratch"
 )
 
 func dumpMySQL(ctx context.Context, src Source, output io.Writer, maria bool) (Format, error) {
@@ -98,12 +100,8 @@ func restoreMySQL(ctx context.Context, src Source, input io.Reader, maria bool) 
 type mycnf struct{ dir string }
 
 func writeMyCNF(src Source, maria bool) (*mycnf, error) {
-	dir, err := os.MkdirTemp("", "dmsx-mycnf-*")
+	dir, cleanup, err := scratch.Dir("mycnf")
 	if err != nil {
-		return nil, err
-	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		os.RemoveAll(dir)
 		return nil, err
 	}
 	ssl := "ssl-mode=DISABLED"
@@ -120,7 +118,7 @@ func writeMyCNF(src Source, maria bool) (*mycnf, error) {
 	body := fmt.Sprintf("[client]\nuser=%s\npassword=\"%s\"\nhost=%s\nport=%d\n%s\n",
 		src.User, password, src.Host, src.Port, ssl)
 	if err := os.WriteFile(filepath.Join(dir, ".my.cnf"), []byte(body), 0o600); err != nil {
-		os.RemoveAll(dir)
+		cleanup()
 		return nil, err
 	}
 	return &mycnf{dir: dir}, nil

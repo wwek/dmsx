@@ -18,12 +18,12 @@ func ddlRequest() Request {
 func TestCutOverOnlyOnRequest(t *testing.T) {
 	req := ddlRequest()
 
-	dry := ghOstArgs(req, "shop", "orders", "ADD COLUMN a int", "/tmp/client.cnf", "/tmp/ghost.sock", "/tmp/ghost.panic", "")
+	dry := ghOstArgs(req, "shop", "orders", "ADD COLUMN a int", "/tmp/client.cnf", controlSocketName, controlPanicName, "")
 	if hasArg(dry, "--execute") {
 		t.Fatalf("a dry run asked gh-ost for the cut-over: %v", dry)
 	}
 	req.Execute = true
-	cutover := ghOstArgs(req, "shop", "orders", "ADD COLUMN a int", "/tmp/client.cnf", "/tmp/ghost.sock", "/tmp/ghost.panic", "")
+	cutover := ghOstArgs(req, "shop", "orders", "ADD COLUMN a int", "/tmp/client.cnf", controlSocketName, controlPanicName, "")
 	if !hasArg(cutover, "--execute") {
 		t.Fatalf("the cut-over was not asked for: %v", cutover)
 	}
@@ -50,7 +50,7 @@ func TestToolArgumentsHoldNoPassword(t *testing.T) {
 	req := ddlRequest()
 	req.Execute = true
 	for _, args := range [][]string{
-		ghOstArgs(req, "shop", "orders", "ADD COLUMN a int", "/tmp/client.cnf", "/tmp/ghost.sock", "/tmp/ghost.panic", ""),
+		ghOstArgs(req, "shop", "orders", "ADD COLUMN a int", "/tmp/client.cnf", controlSocketName, controlPanicName, ""),
 		ptArgs(req, "shop", "orders", "ADD COLUMN a int", "/tmp/client.cnf"),
 	} {
 		for _, arg := range args {
@@ -65,11 +65,11 @@ func TestToolArgumentsHoldNoPassword(t *testing.T) {
 // gh-ost, which is the tool that has the check.
 func TestPortValidationIsSkippedOnRequestOnly(t *testing.T) {
 	req := ddlRequest()
-	if hasArg(ghOstArgs(req, "shop", "orders", "ADD COLUMN a int", "/tmp/client.cnf", "/tmp/ghost.sock", "/tmp/ghost.panic", ""), "--skip-port-validation") {
+	if hasArg(ghOstArgs(req, "shop", "orders", "ADD COLUMN a int", "/tmp/client.cnf", controlSocketName, controlPanicName, ""), "--skip-port-validation") {
 		t.Fatal("the port check was dropped without a request")
 	}
 	req.SkipPortValidation = true
-	if !hasArg(ghOstArgs(req, "shop", "orders", "ADD COLUMN a int", "/tmp/client.cnf", "/tmp/ghost.sock", "/tmp/ghost.panic", ""), "--skip-port-validation") {
+	if !hasArg(ghOstArgs(req, "shop", "orders", "ADD COLUMN a int", "/tmp/client.cnf", controlSocketName, controlPanicName, ""), "--skip-port-validation") {
 		t.Fatal("the port check was not dropped on request")
 	}
 	req.SkipPortValidation = true
@@ -80,7 +80,7 @@ func TestPortValidationIsSkippedOnRequestOnly(t *testing.T) {
 
 func TestToolArgumentsNameTheStatementAndTheServer(t *testing.T) {
 	req := ddlRequest()
-	gh := strings.Join(ghOstArgs(req, "shop", "orders", "ADD COLUMN a int", "/tmp/client.cnf", "/tmp/ghost.sock", "/tmp/ghost.panic", ""), " ")
+	gh := strings.Join(ghOstArgs(req, "shop", "orders", "ADD COLUMN a int", "/tmp/client.cnf", controlSocketName, controlPanicName, ""), " ")
 	for _, want := range []string{"--database=shop", "--table=orders", "--alter=ADD COLUMN a int", "--conf=/tmp/client.cnf", "--chunk-size=1000"} {
 		if !strings.Contains(gh, want) {
 			t.Fatalf("missing %s in %s", want, gh)
@@ -108,7 +108,7 @@ func hasArg(args []string, want string) bool {
 func TestNoRunDropsTheOldTable(t *testing.T) {
 	req := ddlRequest()
 	req.Execute = true
-	args := ghOstArgs(req, "shop", "orders", "ADD COLUMN a int", "/tmp/client.cnf", "/tmp/ghost.sock", "/tmp/ghost.panic", "/tmp/cutover.flag")
+	args := ghOstArgs(req, "shop", "orders", "ADD COLUMN a int", "/tmp/client.cnf", controlSocketName, controlPanicName, controlPostponeName)
 	for _, banned := range []string{"--initially-drop-old-table", "--initially-drop-ghost-table", "--ok-to-drop-table"} {
 		if hasArg(args, banned) {
 			t.Fatalf("%s removes the material a rollback needs: %v", banned, args)
@@ -126,11 +126,11 @@ func TestCutOverIsHeldBack(t *testing.T) {
 	req := ddlRequest()
 	req.Execute = true
 	req.Postpone = true
-	args := ghOstArgs(req, "shop", "orders", "ADD COLUMN a int", "/tmp/client.cnf", "/tmp/ghost.sock", "/tmp/ghost.panic", "/tmp/cutover.flag")
-	if !hasArg(args, "--postpone-cut-over-flag-file=/tmp/cutover.flag") {
+	args := ghOstArgs(req, "shop", "orders", "ADD COLUMN a int", "/tmp/client.cnf", controlSocketName, controlPanicName, controlPostponeName)
+	if !hasArg(args, "--postpone-cut-over-flag-file="+controlPostponeName) {
 		t.Fatalf("the cut-over was not postponed: %v", args)
 	}
-	if !hasArg(args, "--serve-socket-file=/tmp/ghost.sock") {
+	if !hasArg(args, "--serve-socket-file="+controlSocketName) {
 		t.Fatalf("the release has no socket to go to: %v", args)
 	}
 }
@@ -149,7 +149,7 @@ func TestReplicaServerIDIsUniquePerRun(t *testing.T) {
 	}
 	req := ddlRequest()
 	req.ReplicaServerID = 1000000123
-	if !hasArg(ghOstArgs(req, "shop", "orders", "ADD COLUMN a int", "/tmp/client.cnf", "/tmp/ghost.sock", "/tmp/ghost.panic", ""), "--replica-server-id=1000000123") {
+	if !hasArg(ghOstArgs(req, "shop", "orders", "ADD COLUMN a int", "/tmp/client.cnf", controlSocketName, controlPanicName, ""), "--replica-server-id=1000000123") {
 		t.Fatal("the derived server id did not reach the tool")
 	}
 }
@@ -220,5 +220,27 @@ func TestAwaitDetection(t *testing.T) {
 	}
 	if awaitingCutOver("Copy: 12/120 10.0%; State: migrating") {
 		t.Fatal("a copy line was mistaken for the gate")
+	}
+}
+
+// gh-ost binds a unix socket, and a socket path longer than the kernel allows
+// cannot be bound at all. The tool therefore gets a bare name from its own
+// directory, and this process dials the absolute path only when it fits.
+func TestControlSocketStaysWithinThePathLimit(t *testing.T) {
+	short := "/var/lib/dmsx/.staging/ghost-123456"
+	if got := controlSocket(short); got != short+"/"+controlSocketName {
+		t.Fatalf("a short scratch root returned %q", got)
+	}
+	deep := "/var/lib/dmsx/.staging/scratch-root-000000000000000000000000000000000000000000000000/TestSometime1234567890/001/.staging/ghost-123456"
+	if got := controlSocket(deep); got != "" {
+		t.Fatalf("a socket under a %d byte path was returned: %q", len(deep), got)
+	}
+	args := ghOstArgs(ddlRequest(), "shop", "orders", "ADD COLUMN a int", "/var/lib/dmsx/.staging/ddl-1/client.cnf", controlSocketName, controlPanicName, controlPostponeName)
+	for _, arg := range args {
+		for _, flag := range []string{"--serve-socket-file=", "--panic-flag-file=", "--postpone-cut-over-flag-file="} {
+			if value, ok := strings.CutPrefix(arg, flag); ok && strings.Contains(value, "/") {
+				t.Fatalf("%s names a directory, so the tool would join it to its working directory: %s", flag, arg)
+			}
+		}
 	}
 }
