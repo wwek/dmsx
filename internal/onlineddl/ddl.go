@@ -16,7 +16,22 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"dmsx/internal/scratch"
 )
+
+// The control files live in the tool's own directory, so the names carry no
+// directory of their own.
+const (
+	controlSocketName   = "ghost.sock"
+	controlPanicName    = "ghost.panic"
+	controlPostponeName = "cutover.flag"
+)
+
+// unixPathLimit is the longest socket path this package will dial. Linux
+// allows 108 bytes and macOS 104, including the terminating byte; a shorter
+// limit avoids depending on which of the two is in force.
+const unixPathLimit = 100
 
 type Request struct {
 	Host      string
@@ -178,6 +193,11 @@ func Run(ctx context.Context, req Request) (Result, error) {
 
 	var bin string
 	var args []string
+	// workDir is the tool's own directory. gh-ost binds a unix socket, and a
+	// socket path may be at most about 100 bytes, which a scratch root under
+	// a long data directory exceeds; a bare name resolved from the tool's
+	// working directory keeps the path it binds short.
+	workDir := ""
 	socketFile := ""
 	panicFile := ""
 	postponeFile := ""
@@ -187,28 +207,32 @@ func Run(ctx context.Context, req Request) (Result, error) {
 		args = ptArgs(req, database, table, body, cnf.path)
 	default:
 		bin = "gh-ost"
-		dir, err := os.MkdirTemp("", "dmsx-ghost-*")
+		dir, cleanup, err := scratch.Dir("ghost")
 		if err != nil {
 			return Result{}, err
 		}
-		defer os.RemoveAll(dir)
-		socketFile = filepath.Join(dir, "ghost.sock")
-		panicFile = filepath.Join(dir, "ghost.panic")
+		defer cleanup()
+		workDir = dir
+		socketFile = controlSocket(dir)
+		panicFile = filepath.Join(dir, controlPanicName)
+		postponeName := ""
 		if req.Postpone {
-			postponeFile = filepath.Join(dir, "cutover.flag")
+			postponeFile = filepath.Join(dir, controlPostponeName)
+			postponeName = controlPostponeName
 			// gh-ost expects the file to exist when the flag names it, or to be
 			// able to create it. Writing it here is the first choice.
 			if err := os.WriteFile(postponeFile, []byte("held until the operator releases it\n"), 0o600); err != nil {
 				return Result{}, err
 			}
 		}
-		args = ghOstArgs(req, database, table, body, cnf.path, socketFile, panicFile, postponeFile)
+		args = ghOstArgs(req, database, table, body, cnf.path, controlSocketName, controlPanicName, postponeName)
 	}
 	path, err := resolveTool(bin)
 	if err != nil {
 		return Result{}, err
 	}
 	cmd := exec.CommandContext(ctx, path, args...)
+	cmd.Dir = workDir
 	// The tool writes to its standard output and to its error output, and
 	// both go into one pipe. One reader then hands the lines to the caller
 	// one after the other, so the caller does not have to guard what it
@@ -304,7 +328,11 @@ func Run(ctx context.Context, req Request) (Result, error) {
 // ghOstArgs are the arguments for one gh-ost run. The old table and the
 // checkpoint are not dropped, the cut-over waits for the operator, and the
 // password stays in the defaults file that the --conf path names.
-func ghOstArgs(req Request, database, table, body, confPath, socketFile, panicFile, postponeFile string) []string {
+//
+// The control files are named without a directory, because gh-ost runs in the
+// directory that holds them and a socket path longer than a unix socket allows
+// cannot be bound.
+func ghOstArgs(req Request, database, table, body, confPath, socketName, panicName, postponeName string) []string {
 	args := []string{
 		"--conf=" + confPath,
 		"--host=" + req.Host,
@@ -317,15 +345,15 @@ func ghOstArgs(req Request, database, table, body, confPath, socketFile, panicFi
 		"--concurrent-rowcount",
 		"--allow-on-master",
 		"--assume-rbr",
-		"--serve-socket-file=" + socketFile,
-		"--panic-flag-file=" + panicFile,
+		"--serve-socket-file=" + socketName,
+		"--panic-flag-file=" + panicName,
 		"--verbose",
 	}
 	if req.ReplicaServerID != 0 {
 		args = append(args, "--replica-server-id="+strconv.FormatUint(uint64(req.ReplicaServerID), 10))
 	}
-	if postponeFile != "" {
-		args = append(args, "--postpone-cut-over-flag-file="+postponeFile)
+	if postponeName != "" {
+		args = append(args, "--postpone-cut-over-flag-file="+postponeName)
 	}
 	if req.Execute {
 		args = append(args, "--execute")
@@ -359,20 +387,31 @@ func ptArgs(req Request, database, table, body, confPath string) []string {
 	return append([]string{"--dry-run"}, args...)
 }
 
+// controlSocket is the path this process dials to send the tool a command, or
+// "" when that path is longer than a socket path may be. The tool still binds
+// the socket in its own directory; each command also has a file fallback, so a
+// long path costs the socket route and nothing else.
+func controlSocket(dir string) string {
+	path := filepath.Join(dir, controlSocketName)
+	if len(path) >= unixPathLimit {
+		return ""
+	}
+	return path
+}
+
 type confFile struct{ dir, path string }
 
 func writeConf(req Request) (*confFile, error) {
-	dir, err := os.MkdirTemp("", "dmsx-ddl-*")
+	dir, cleanup, err := scratch.Dir("ddl")
 	if err != nil {
 		return nil, err
 	}
-	_ = os.Chmod(dir, 0o700)
 	password := strings.ReplaceAll(req.Password, `\`, `\\`)
 	password = strings.ReplaceAll(password, `"`, `\"`)
 	body := fmt.Sprintf("[client]\nuser=%s\npassword=\"%s\"\nhost=%s\nport=%d\n", req.User, password, req.Host, req.Port)
 	path := filepath.Join(dir, "client.cnf")
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
-		os.RemoveAll(dir)
+		cleanup()
 		return nil, err
 	}
 	return &confFile{dir: dir, path: path}, nil

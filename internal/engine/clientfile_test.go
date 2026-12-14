@@ -5,11 +5,14 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"dmsx/internal/scratch"
 )
 
 // The password goes into a client file that only its owner can read, and not
 // into the process arguments where anyone can read it.
 func TestClientFilesHoldThePasswordWithTightPermissions(t *testing.T) {
+	scratch.Use(t.TempDir())
 	src := Source{Engine: MySQL, Host: "db.example", Port: 3306, User: "root",
 		Password: "secret-pass", Database: "shop"}
 

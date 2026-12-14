@@ -1012,10 +1012,13 @@ func (a *App) StartRestore(ctx context.Context, backupID string, target RestoreT
 
 func (a *App) executeRestore(ctx context.Context, run BackupRun, job RestoreRun, target RestoreTarget) {
 	defer a.untrack(job.ID)
-	report, err := a.restoreOnce(ctx, run, job.SourceDatabase, target)
+	report, stats, err := a.restoreOnce(ctx, run, job.SourceDatabase, target)
 	now := time.Now().UTC()
 	job.FinishedAt = &now
 	job.Report = report
+	job.Streamed = stats.Streamed
+	job.StagedBytes = stats.StagedBytes
+	job.StagingDir = stats.StagingDir
 	cancelled := ctx.Err() != nil
 	if err != nil {
 		job.Status = "failed"
@@ -1043,31 +1046,34 @@ func (a *App) executeRestore(ctx context.Context, run BackupRun, job RestoreRun,
 	a.notify(run.DatabaseID, notify.Message{Event: notify.EventRestoreFailed, Heading: "恢复失败：" + name, Text: text + "\n错误：" + clipText(job.Error, 1500)})
 }
 
-func (a *App) restoreOnce(ctx context.Context, run BackupRun, source string, target RestoreTarget) (string, error) {
-	body, _, err := a.openRunObject(ctx, run.ID, source)
-	if err != nil {
-		return "", err
-	}
-	defer body.Close()
+func (a *App) restoreOnce(ctx context.Context, run BackupRun, source string, target RestoreTarget) (string, engine.RestoreStats, error) {
 	src := engine.Source{
-		Engine:   restoreEngineName(run.Codec),
-		Host:     target.Host,
-		Port:     target.Port,
-		User:     target.Username,
-		Password: target.Password,
-		Database: target.Database,
-		SSL:      target.SSL,
-		Parallel: target.Parallel,
+		Engine:       restoreEngineName(run.Codec),
+		Host:         target.Host,
+		Port:         target.Port,
+		User:         target.Username,
+		Password:     target.Password,
+		Database:     target.Database,
+		SSL:          target.SSL,
+		Parallel:     target.Parallel,
+		ArchiveBytes: run.Bytes,
 	}
 	format := engine.Format{Name: run.Codec, CompressInPipeline: run.Codec == "mysql-sql" || run.Codec == "mariadb-sql"}
-	if err := engine.Restore(ctx, src, format, body); err != nil {
-		return "", err
+	// Every pass opens the stored object again. A PostgreSQL restore asks
+	// twice, so the archive is read from storage twice and never copied.
+	open := func() (io.ReadCloser, error) {
+		body, _, err := a.openRunObject(ctx, run.ID, source)
+		return body, err
+	}
+	stats, err := engine.Restore(ctx, src, format, open)
+	if err != nil {
+		return "", stats, err
 	}
 	if !target.Verify {
-		return "", nil
+		return "", stats, nil
 	}
 	report, err := verifyRestore(ctx, src)
-	return report, err
+	return report, stats, err
 }
 
 func clampRestoreParallel(codec string, target *RestoreTarget) {
@@ -1154,6 +1160,33 @@ func (a *App) schedulePass(ctx context.Context) {
 		_, _ = a.startBackup(ctx, cfg.ID, false)
 	}
 	a.scheduleArchivePass(ctx, now)
+	a.scheduleFilePass(ctx, now)
+}
+
+// scheduleFilePass starts the file plans whose slot arrived. A plan with a
+// snapshot already running is skipped, because two restic runs on one
+// repository would race on the same index files.
+func (a *App) scheduleFilePass(ctx context.Context, now time.Time) {
+	plans, err := a.ListFilePlans(ctx)
+	if err != nil {
+		return
+	}
+	snapshots, _ := a.ListFileSnapshots(ctx)
+	running := map[string]bool{}
+	for _, snapshot := range snapshots {
+		if snapshot.Status == "running" {
+			running[snapshot.PlanID] = true
+		}
+	}
+	for _, plan := range plans {
+		if !plan.Enabled || running[plan.ID] {
+			continue
+		}
+		if !plan.Schedule.IsDue(now, plan.LastRunAt) {
+			continue
+		}
+		_, _ = a.StartFileBackup(ctx, plan.ID)
+	}
 }
 
 func (a *App) scheduleArchivePass(ctx context.Context, now time.Time) {

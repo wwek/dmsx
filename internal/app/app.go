@@ -14,6 +14,7 @@ import (
 
 	"dmsx/internal/engine"
 	"dmsx/internal/repo"
+	"dmsx/internal/scratch"
 	"dmsx/internal/secret"
 	"dmsx/internal/sqlident"
 	"dmsx/internal/storage"
@@ -46,6 +47,10 @@ func Open(dataDir string) (*App, error) {
 	if err := os.MkdirAll(dataDir, 0o750); err != nil {
 		return nil, err
 	}
+	// A helper that needs a short-lived file — a client credential file, a
+	// tool work directory, a staged archive — creates it here, so a run never
+	// writes into the system temp directory.
+	scratch.Use(filepath.Join(dataDir, ".staging"))
 	keyPath := filepath.Join(dataDir, "master.key")
 	box, err := secret.Load(keyPath)
 	if err != nil {
@@ -155,6 +160,7 @@ func (a *App) recoverInterrupted() {
 			_ = a.repo.Put(context.Background(), kindRestore, run.ID, run)
 		}
 	}
+	a.recoverFileRuns(now)
 }
 
 func (a *App) CreateDatabase(ctx context.Context, in Database) (Database, error) {

@@ -387,6 +387,115 @@ func registerAPI(r gin.IRoutes, application *app.App) {
 		c.JSON(http.StatusOK, gin.H{"rows": rows})
 	})
 
+	// File backups: restic snapshots of directories on this machine.
+	r.GET("/api/files/tool", func(c *gin.Context) {
+		info, err := application.FileTool(c.Request.Context())
+		respond(c, info, err)
+	})
+	r.GET("/api/files/plans", func(c *gin.Context) {
+		rows, err := application.ListFilePlans(c.Request.Context())
+		respond(c, rows, err)
+	})
+	r.POST("/api/files/plans", func(c *gin.Context) {
+		var in app.FilePlan
+		if !bindJSON(c, &in) {
+			return
+		}
+		row, err := application.CreateFilePlan(c.Request.Context(), in)
+		respond(c, row, err)
+	})
+	r.PUT("/api/files/plans/:id", func(c *gin.Context) {
+		var in app.FilePlan
+		if !bindJSON(c, &in) {
+			return
+		}
+		row, err := application.UpdateFilePlan(c.Request.Context(), c.Param("id"), in)
+		respond(c, row, err)
+	})
+	r.DELETE("/api/files/plans/:id", func(c *gin.Context) {
+		respondOK(c, application.DeleteFilePlan(c.Request.Context(), c.Param("id")))
+	})
+	r.POST("/api/files/plans/:id/run", func(c *gin.Context) {
+		row, err := application.StartFileBackup(c.Request.Context(), c.Param("id"))
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		c.JSON(http.StatusAccepted, row)
+	})
+	// check verifies the repository. readData is the share of stored data read
+	// back, for example "5%".
+	r.POST("/api/files/plans/:id/check", func(c *gin.Context) {
+		var in struct {
+			ReadData string `json:"readData"`
+		}
+		_ = c.ShouldBindJSON(&in)
+		row, err := application.CheckFileRepository(c.Request.Context(), c.Param("id"), in.ReadData)
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		c.JSON(http.StatusAccepted, row)
+	})
+	// forget applies the plan's retention policy. A dry run reports what would
+	// go; only dryRun=false removes snapshots, and prune is what frees space.
+	r.POST("/api/files/plans/:id/forget", func(c *gin.Context) {
+		var in struct {
+			DryRun bool `json:"dryRun"`
+			Prune  bool `json:"prune"`
+		}
+		_ = c.ShouldBindJSON(&in)
+		row, err := application.ForgetFileSnapshots(c.Request.Context(), c.Param("id"), in.DryRun, in.Prune)
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		c.JSON(http.StatusAccepted, row)
+	})
+	r.GET("/api/files/snapshots", func(c *gin.Context) {
+		rows, err := application.ListFileSnapshots(c.Request.Context())
+		respond(c, rows, err)
+	})
+	r.POST("/api/files/snapshots/:id/cancel", func(c *gin.Context) {
+		application.CancelFileRun(c.Param("id"))
+		application.Audit(c.Request.Context(), "file_backup.cancel", c.Param("id"))
+		c.JSON(http.StatusOK, gin.H{"ok": true})
+	})
+	// diff reports what changed since an earlier snapshot, which is how a
+	// later backup of an unchanged tree shows it added nothing.
+	r.GET("/api/files/snapshots/:id/diff", func(c *gin.Context) {
+		text, err := application.DiffFileSnapshots(c.Request.Context(), c.Param("id"), c.Query("base"))
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"diff": text})
+	})
+	r.POST("/api/files/snapshots/:id/restore", func(c *gin.Context) {
+		var in app.FileRestoreRequest
+		if !bindJSON(c, &in) {
+			return
+		}
+		row, err := application.StartFileRestore(c.Request.Context(), c.Param("id"), in)
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		c.JSON(http.StatusAccepted, row)
+	})
+	r.GET("/api/files/restores", func(c *gin.Context) {
+		rows, err := application.ListFileRestores(c.Request.Context())
+		respond(c, rows, err)
+	})
+	r.GET("/api/files/checks", func(c *gin.Context) {
+		rows, err := application.ListFileChecks(c.Request.Context())
+		respond(c, rows, err)
+	})
+	r.GET("/api/files/forgets", func(c *gin.Context) {
+		rows, err := application.ListFileForgets(c.Request.Context())
+		respond(c, rows, err)
+	})
+
 	r.GET("/api/ddl/runs", func(c *gin.Context) {
 		rows, err := application.ListDDL(c.Request.Context())
 		respond(c, rows, err)

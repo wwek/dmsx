@@ -51,7 +51,19 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-      - run: sudo apt-get update && sudo apt-get install -y default-mysql-client
+      - run: sudo apt-get update && sudo apt-get install -y default-mysql-client postgresql-client
+      - name: install restic
+        run: |
+          set -euo pipefail
+          version=0.20.0
+          base="https://github.com/restic/restic/releases/download/v${version}"
+          file="restic_${version}_linux_amd64.bz2"
+          curl -fsSL -o "$file" "${base}/${file}"
+          curl -fsSL -o SHA256SUMS "${base}/SHA256SUMS"
+          grep "  ${file}$" SHA256SUMS | sha256sum -c -
+          bunzip2 -f "$file"
+          sudo install -m 0755 "restic_${version}_linux_amd64" /usr/local/bin/restic
+          restic version
       - name: install gh-ost
         run: |
           set -euo pipefail

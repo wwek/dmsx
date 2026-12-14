@@ -28,6 +28,11 @@ const (
 	kindHealth      = "health_state"
 	kindAudit       = "audit"
 	kindWalSegment  = "wal_segment"
+	kindFilePlan    = "file_plan"
+	kindFileSnap    = "file_snapshot"
+	kindFileCheck   = "file_check"
+	kindFileRestore = "file_restore"
+	kindFileForget  = "file_forget"
 )
 
 // WalSegment is one uploaded WAL file for a physical database.
@@ -318,12 +323,17 @@ type RestoreRun struct {
 	Engine     string `json:"engine"`
 	Database   string `json:"database"`
 	// SourceDatabase is the database inside the run that was restored.
-	SourceDatabase string     `json:"sourceDatabase,omitempty"`
-	Status         string     `json:"status"`
-	Error          string     `json:"error"`
-	Report         string     `json:"report,omitempty"`
-	StartedAt      time.Time  `json:"startedAt"`
-	FinishedAt     *time.Time `json:"finishedAt,omitempty"`
+	SourceDatabase string `json:"sourceDatabase,omitempty"`
+	Status         string `json:"status"`
+	Error          string `json:"error"`
+	Report         string `json:"report,omitempty"`
+	// Streamed is true when the dump went from storage to the tool without a
+	// local copy. StagingDir is set only for a restore that needed one.
+	Streamed    bool       `json:"streamed"`
+	StagedBytes int64      `json:"stagedBytes,omitempty"`
+	StagingDir  string     `json:"stagingDir,omitempty"`
+	StartedAt   time.Time  `json:"startedAt"`
+	FinishedAt  *time.Time `json:"finishedAt,omitempty"`
 }
 
 // The statuses an archive job moves through. Staging writes objects and
@@ -564,6 +574,131 @@ type DDLRun struct {
 	// QueuedAt is when the operator submitted the run; StartedAt is when the
 	// database's lane was granted.
 	QueuedAt   time.Time  `json:"queuedAt,omitempty"`
+	StartedAt  time.Time  `json:"startedAt"`
+	FinishedAt *time.Time `json:"finishedAt,omitempty"`
+}
+
+// FilePlan is one set of directories on this machine backed up as restic
+// snapshots into one repository.
+//
+// A path is read where dmsx runs. A directory on another host is not a source:
+// mount it here, or the run would silently back up nothing.
+type FilePlan struct {
+	ID        string `json:"id"`
+	Name      string `json:"name"`
+	StorageID string `json:"storageId"`
+	// Paths are absolute directories or files to snapshot.
+	Paths []string `json:"paths"`
+	// Excludes are restic exclude patterns, which understand **.
+	Excludes  []string          `json:"excludes"`
+	Schedule  schedule.Schedule `json:"schedule"`
+	Retention retention.Policy  `json:"retention"`
+	Enabled   bool              `json:"enabled"`
+	// AutoForget applies Retention and prunes after a successful backup.
+	// Forgetting deletes snapshots, so it is off unless the operator turns it
+	// on; the manual endpoint runs the same policy as a dry run first.
+	AutoForget bool `json:"autoForget"`
+	// CheckReadData is the share of stored data a scheduled check reads back,
+	// for example "5%". Empty checks the structure without reading data.
+	CheckReadData string `json:"checkReadData"`
+	// RepositoryPassword is write-only. Set it to open a repository that
+	// already exists; blank generates one on create and keeps the stored one
+	// on update.
+	RepositoryPassword string `json:"repositoryPassword,omitempty"`
+	// PasswordCipher is the repository password, sealed with master.key. It
+	// leaves this package only as the password file restic reads.
+	PasswordCipher string     `json:"passwordCipher,omitempty"`
+	HasPassword    bool       `json:"hasPassword"`
+	LastRunAt      *time.Time `json:"lastRunAt,omitempty"`
+	CreatedAt      time.Time  `json:"createdAt"`
+}
+
+// Public hides the sealed repository password, as the connection rows do.
+func (p FilePlan) Public() FilePlan {
+	out := p
+	out.HasPassword = p.PasswordCipher != ""
+	out.PasswordCipher = ""
+	out.RepositoryPassword = ""
+	return out
+}
+
+// FileSnapshot is one snapshot dmsx took, with the progress restic reported
+// while it ran.
+type FileSnapshot struct {
+	ID         string `json:"id"`
+	PlanID     string `json:"planId"`
+	Repository string `json:"repository"`
+	// SnapshotID is restic's snapshot id, empty until the snapshot exists.
+	SnapshotID string `json:"snapshotId"`
+	ShortID    string `json:"shortId"`
+	// Status is running, success, partial or failed. Partial means the
+	// snapshot exists and some source files could not be read.
+	Status     string   `json:"status"`
+	Error      string   `json:"error"`
+	ExitCode   int      `json:"exitCode,omitempty"`
+	FileErrors []string `json:"fileErrors,omitempty"`
+	Paths      []string `json:"paths"`
+	Excludes   []string `json:"excludes"`
+
+	Percent     float64 `json:"percent"`
+	FilesDone   int64   `json:"filesDone"`
+	TotalFiles  int64   `json:"totalFiles"`
+	BytesDone   int64   `json:"bytesDone"`
+	TotalBytes  int64   `json:"totalBytes"`
+	CurrentFile string  `json:"currentFile,omitempty"`
+
+	FilesNew        int64 `json:"filesNew"`
+	FilesChanged    int64 `json:"filesChanged"`
+	FilesUnmodified int64 `json:"filesUnmodified"`
+	// DataAdded is what the repository did not hold yet: the difference
+	// between a first backup and the one after it.
+	DataAdded  int64 `json:"dataAdded"`
+	DurationMS int64 `json:"durationMs"`
+
+	StartedAt  time.Time  `json:"startedAt"`
+	FinishedAt *time.Time `json:"finishedAt,omitempty"`
+}
+
+// FileCheck is one repository check: the structure, or that share of the
+// stored data read back and decrypted.
+type FileCheck struct {
+	ID             string     `json:"id"`
+	PlanID         string     `json:"planId"`
+	Status         string     `json:"status"`
+	ReadDataSubset string     `json:"readDataSubset,omitempty"`
+	Report         string     `json:"report"`
+	Error          string     `json:"error"`
+	StartedAt      time.Time  `json:"startedAt"`
+	FinishedAt     *time.Time `json:"finishedAt,omitempty"`
+}
+
+// FileRestore is one snapshot restored into a new directory.
+type FileRestore struct {
+	ID               string     `json:"id"`
+	PlanID           string     `json:"planId"`
+	SnapshotRecordID string     `json:"snapshotRecordId"`
+	SnapshotID       string     `json:"snapshotId"`
+	Target           string     `json:"target"`
+	Include          []string   `json:"include,omitempty"`
+	Verify           bool       `json:"verify"`
+	Status           string     `json:"status"`
+	Error            string     `json:"error"`
+	Report           string     `json:"report"`
+	StartedAt        time.Time  `json:"startedAt"`
+	FinishedAt       *time.Time `json:"finishedAt,omitempty"`
+}
+
+// FileForget is one retention decision, dry run or applied.
+type FileForget struct {
+	ID         string     `json:"id"`
+	PlanID     string     `json:"planId"`
+	DryRun     bool       `json:"dryRun"`
+	Prune      bool       `json:"prune"`
+	Policy     string     `json:"policy"`
+	Status     string     `json:"status"`
+	Kept       []string   `json:"kept"`
+	Removed    []string   `json:"removed"`
+	Error      string     `json:"error"`
 	StartedAt  time.Time  `json:"startedAt"`
 	FinishedAt *time.Time `json:"finishedAt,omitempty"`
 }

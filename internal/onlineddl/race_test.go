@@ -8,6 +8,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"dmsx/internal/scratch"
 )
 
 // The tool writes to its standard output and to its error output, and both
@@ -28,6 +30,7 @@ done
 		t.Fatal(err)
 	}
 	t.Setenv("DMSX_GH_OST", tool)
+	scratch.Use(t.TempDir())
 
 	var active int32
 	var overlapped int32

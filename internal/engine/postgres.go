@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"dmsx/internal/scratch"
 )
 
 func dumpPostgresLogical(ctx context.Context, src Source, output io.Writer) (Format, error) {
@@ -159,42 +161,102 @@ func runBaseBackup(ctx context.Context, src Source, codec string, output io.Writ
 	return runCapture(ctx, "pg_basebackup", args, env, nil, output, 64<<10)
 }
 
-func restorePostgres(ctx context.Context, src Source, input io.Reader) error {
+// restorePostgres loads a custom-format dump.
+//
+// The list of objects is read first, because the list is what drops extensions
+// and user mappings so a target without them can still load. pg_restore -L
+// reads that list from a file and the archive from its input, so neither pass
+// needs a local copy of the dump: the stored object is opened twice.
+//
+// Parallel restore is the one case that needs a seekable archive, so it stages
+// the dump under the data directory after checking the free space there, and
+// removes it when the load ends.
+func restorePostgres(ctx context.Context, src Source, open OpenStream) (RestoreStats, error) {
 	pass, err := writePGPass(src)
 	if err != nil {
-		return err
+		return RestoreStats{}, err
 	}
 	defer pass.remove()
-	// -L and -j both need a seekable archive. The body is staged only for this
-	// restore, never on the backup upload path. The list drops extensions and
-	// user mappings so a target that does not have them can still load the dump.
-	dir, err := os.MkdirTemp("", "dmsx-pgrestore-*")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(dir)
-	archive := filepath.Join(dir, "backup.dump")
-	f, err := os.Create(archive)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(f, input); err != nil {
-		_ = f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
 	env := pgEnv(src, pass.path)
-	var listed strings.Builder
-	if _, err := runCapture(ctx, "pg_restore", []string{"-l", archive}, env, nil, &listed, 64<<10); err != nil {
-		return err
+	dir, cleanup, err := scratch.Dir("pgrestore")
+	if err != nil {
+		return RestoreStats{}, err
+	}
+	defer cleanup()
+
+	list, err := readRestoreTOC(ctx, open, env)
+	if err != nil {
+		return RestoreStats{}, err
 	}
 	toc := filepath.Join(dir, "toc.list")
-	if err := os.WriteFile(toc, []byte(filterRestoreTOC(listed.String())), 0o600); err != nil {
-		return err
+	if err := os.WriteFile(toc, []byte(filterRestoreTOC(list)), 0o600); err != nil {
+		return RestoreStats{}, err
 	}
-	return run(ctx, "pg_restore", postgresRestoreArgs(src, toc, archive), env, nil, io.Discard)
+
+	if src.Parallel <= 1 {
+		body, err := open()
+		if err != nil {
+			return RestoreStats{}, err
+		}
+		defer body.Close()
+		if err := run(ctx, "pg_restore", postgresRestoreArgs(src, toc, ""), env, body, io.Discard); err != nil {
+			return RestoreStats{}, err
+		}
+		return RestoreStats{Streamed: true}, nil
+	}
+
+	archive := filepath.Join(dir, "backup.dump")
+	staged, err := stageArchive(ctx, archive, src.ArchiveBytes, open)
+	if err != nil {
+		return RestoreStats{}, err
+	}
+	if err := run(ctx, "pg_restore", postgresRestoreArgs(src, toc, archive), env, nil, io.Discard); err != nil {
+		return RestoreStats{}, err
+	}
+	return RestoreStats{StagedBytes: staged, StagingDir: dir}, nil
+}
+
+// readRestoreTOC runs pg_restore -l over one open of the stored dump.
+func readRestoreTOC(ctx context.Context, open OpenStream, env []string) (string, error) {
+	body, err := open()
+	if err != nil {
+		return "", err
+	}
+	defer body.Close()
+	var listed strings.Builder
+	if _, err := runCapture(ctx, "pg_restore", []string{"-l"}, env, body, &listed, 64<<10); err != nil {
+		return "", err
+	}
+	return listed.String(), nil
+}
+
+// stageArchive copies the stored dump into path for a restore that needs a
+// seekable archive. It refuses when the data directory cannot hold it, so a
+// full disk fails before the copy rather than halfway through.
+func stageArchive(ctx context.Context, path string, declared int64, open OpenStream) (int64, error) {
+	if free, err := freeSpace(filepath.Dir(path)); err == nil && declared > 0 && declared > free {
+		return 0, fmt.Errorf("a parallel restore needs %d bytes for the archive and %s has %d free", declared, filepath.Dir(path), free)
+	}
+	body, err := open()
+	if err != nil {
+		return 0, err
+	}
+	defer body.Close()
+	f, err := os.Create(path)
+	if err != nil {
+		return 0, err
+	}
+	written, err := io.Copy(f, body)
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return 0, err
+	}
+	if declared > 0 && written != declared {
+		return 0, fmt.Errorf("the archive is %d bytes and the run recorded %d", written, declared)
+	}
+	return written, nil
 }
 
 func pgEnv(src Source, passPath string) []string {
@@ -269,12 +331,8 @@ func PreparePGPass(src Source) (path string, cleanup func(), err error) {
 }
 
 func writePGPass(src Source) (*pgpass, error) {
-	dir, err := os.MkdirTemp("", "dmsx-pgpass-*")
+	dir, cleanup, err := scratch.Dir("pgpass")
 	if err != nil {
-		return nil, err
-	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		os.RemoveAll(dir)
 		return nil, err
 	}
 	password := strings.ReplaceAll(src.Password, `\`, `\\`)
@@ -282,7 +340,7 @@ func writePGPass(src Source) (*pgpass, error) {
 	line := fmt.Sprintf("%s:%d:%s:%s:%s\n", src.Host, src.Port, src.Database, src.User, password)
 	path := filepath.Join(dir, "pgpass")
 	if err := os.WriteFile(path, []byte(line), 0o600); err != nil {
-		os.RemoveAll(dir)
+		cleanup()
 		return nil, err
 	}
 	return &pgpass{path: path, dir: dir}, nil
