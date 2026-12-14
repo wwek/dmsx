@@ -194,6 +194,11 @@ export type Messages = {
     physicalModeIncr: string
     walEnabled: string
     physicalCodec: string
+    dumpTool: string
+    dumpToolNative: string
+    dumpToolClient: string
+    dumpToolHint: string
+    dumpWorkers: string
     parallel: string
     verify: string
     schedule: string

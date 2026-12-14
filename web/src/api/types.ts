@@ -103,6 +103,10 @@ export type BackupConfig = {
   excludeTables?: string[]
   includeSchemas?: string[]
   excludeTableData?: string[]
+  /** "native" (or empty) is the dmsx writer, "client" runs mysqldump. */
+  dumpTool?: string
+  /** Tables one MySQL dump reads at once. 0 is the default. */
+  parallel?: number
   maxBackupSizeMb?: number
   maxTotalSizeMb?: number
   maxFailedTries?: number

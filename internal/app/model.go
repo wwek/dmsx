@@ -190,6 +190,12 @@ type BackupConfig struct {
 	// takes a full first, then PG 17+ incremental backups that need a parent
 	// backup_manifest sidecar.
 	PhysicalMode string `json:"physicalMode,omitempty"`
+	// DumpTool picks the MySQL logical writer: empty or "native" is dmsx's own
+	// dump, "client" runs mysqldump or mariadb-dump.
+	DumpTool string `json:"dumpTool,omitempty"`
+	// Parallel is how many tables a logical MySQL dump reads at once. 0 uses
+	// the default.
+	Parallel int `json:"parallel,omitempty"`
 	// WalEnabled starts pg_receivewal for this plan's database after the first
 	// successful physical backup. Segments upload under wal/{databaseId}/.
 	WalEnabled bool `json:"walEnabled,omitempty"`
@@ -265,22 +271,26 @@ type RunObject struct {
 	// SchemaTables the number of tables in it. A run records it so a later
 	// reader can tell which version of the structure this object holds.
 	Schema *engine.SchemaDigest `json:"schema,omitempty"`
+	// Snapshot is the read view the object was written from: the lock that
+	// made it one instant, the binary log position and the GTID set.
+	Snapshot *engine.SnapshotInfo `json:"snapshot,omitempty"`
 }
 
 // RunManifest is the object that names every database of a run with more than
 // one database. It keeps the run addressable as one restore point even though
 // each database is its own dump.
 type RunManifest struct {
-	RunID       string             `json:"runId"`
-	ConfigID    string             `json:"configId"`
-	DatabaseID  string             `json:"databaseId"`
-	Instance    string             `json:"instance"`
-	Engine      string             `json:"engine"`
-	Encrypted   bool               `json:"encrypted"`
-	StartedAt   time.Time          `json:"startedAt"`
-	FinishedAt  *time.Time         `json:"finishedAt,omitempty"`
-	Consistency string             `json:"consistency"`
-	Databases   []ManifestDatabase `json:"databases"`
+	RunID       string               `json:"runId"`
+	ConfigID    string               `json:"configId"`
+	DatabaseID  string               `json:"databaseId"`
+	Instance    string               `json:"instance"`
+	Engine      string               `json:"engine"`
+	Encrypted   bool                 `json:"encrypted"`
+	StartedAt   time.Time            `json:"startedAt"`
+	FinishedAt  *time.Time           `json:"finishedAt,omitempty"`
+	Consistency string               `json:"consistency"`
+	Snapshot    *engine.SnapshotInfo `json:"snapshot,omitempty"`
+	Databases   []ManifestDatabase   `json:"databases"`
 }
 
 // ManifestDatabase is one database entry of RunManifest.
@@ -293,6 +303,7 @@ type ManifestDatabase struct {
 	Start    *engine.SnapshotPosition `json:"start,omitempty"`
 	End      *engine.SnapshotPosition `json:"end,omitempty"`
 	Schema   *engine.SchemaDigest     `json:"schema,omitempty"`
+	Snapshot *engine.SnapshotInfo     `json:"snapshot,omitempty"`
 }
 
 type RestoreTarget struct {

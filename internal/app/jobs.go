@@ -268,6 +268,8 @@ func (a *App) backupOnce(ctx context.Context, cfg *BackupConfig, run *BackupRun)
 		return fmt.Errorf("physical backup is the PostgreSQL base-backup stream")
 	}
 	src.PhysicalCodec = cfg.PhysicalCodec
+	src.DumpMode = cfg.DumpTool
+	src.Parallel = cfg.Parallel
 	src.ExcludeTables = cfg.ExcludeTables
 	src.IncludeSchemas = cfg.IncludeSchemas
 	src.ExcludeTableData = cfg.ExcludeData
@@ -282,6 +284,17 @@ func (a *App) backupOnce(ctx context.Context, cfg *BackupConfig, run *BackupRun)
 	targets, err := backupTargets(*cfg, db)
 	if err != nil {
 		return err
+	}
+	// A logical MySQL run reads every database it covers from one read view.
+	// The client dump mode keeps its own position per database, which is what
+	// it can do.
+	if (src.Engine == engine.MySQL || src.Engine == engine.MariaDB) && cfg.Method != "physical" && src.DumpMode != engine.DumpClient {
+		snapshot, snapErr := engine.OpenMySQLSnapshot(ctx, src, targets, engine.DumpWorkers(src))
+		if snapErr != nil {
+			return snapErr
+		}
+		defer snapshot.Close()
+		src.Snapshot = snapshot
 	}
 	fileID, err := uuid.Parse(run.ID)
 	if err != nil {
@@ -312,8 +325,17 @@ func (a *App) backupOnce(ctx context.Context, cfg *BackupConfig, run *BackupRun)
 		}
 		// The two readings bracket this database's dump. A login that may back
 		// up but may not read the binary log records the error and the backup
-		// still runs.
-		start := engine.ReadSnapshotPosition(ctx, one)
+		// still runs. A shared read view pins the position instead, so every
+		// database of the run names the same one.
+		var start engine.SnapshotPosition
+		var snapshotInfo *engine.SnapshotInfo
+		if src.Snapshot != nil {
+			info := src.Snapshot.Info()
+			snapshotInfo = &info
+			start = info.Position
+		} else {
+			start = engine.ReadSnapshotPosition(ctx, one)
+		}
 		// The digest names the structure this object was read with. The lane
 		// keeps a structure change out for the whole run, so the digest cannot
 		// change under the dump.
@@ -330,8 +352,12 @@ func (a *App) backupOnce(ctx context.Context, cfg *BackupConfig, run *BackupRun)
 			run.Bytes = written
 			return dumpErr
 		}
-		end := engine.ReadSnapshotPosition(ctx, one)
+		end := start
+		if src.Snapshot == nil {
+			end = engine.ReadSnapshotPosition(ctx, one)
+		}
 		run.Objects = append(run.Objects, RunObject{
+			Snapshot: snapshotInfo,
 			Database: one.Database,
 			Key:      key,
 			Bytes:    result.Bytes,
@@ -363,7 +389,7 @@ func (a *App) backupOnce(ctx context.Context, cfg *BackupConfig, run *BackupRun)
 		}
 	}
 	if multi {
-		if err := a.saveRunManifest(ctx, *cfg, db, run, store, prefix); err != nil {
+		if err := a.saveRunManifest(ctx, *cfg, db, run, store, prefix, src.Snapshot); err != nil {
 			_ = a.deleteObjects(context.WithoutCancel(ctx), cfg.StorageID, writtenKeys...)
 			return err
 		}
@@ -372,8 +398,8 @@ func (a *App) backupOnce(ctx context.Context, cfg *BackupConfig, run *BackupRun)
 }
 
 // saveRunManifest stores the one object that names every database of a run.
-func (a *App) saveRunManifest(ctx context.Context, cfg BackupConfig, db Database, run *BackupRun, store storage.Store, prefix string) error {
-	body, err := json.MarshalIndent(buildRunManifest(cfg, db, *run), "", "  ")
+func (a *App) saveRunManifest(ctx context.Context, cfg BackupConfig, db Database, run *BackupRun, store storage.Store, prefix string, snapshot *engine.MySQLSnapshot) error {
+	body, err := json.MarshalIndent(buildRunManifest(cfg, db, *run, snapshot), "", "  ")
 	if err != nil {
 		return err
 	}
@@ -386,10 +412,10 @@ func (a *App) saveRunManifest(ctx context.Context, cfg BackupConfig, db Database
 	return nil
 }
 
-// buildRunManifest is the restore point of a run with several databases. Each
-// database is its own snapshot, so the manifest says so instead of implying one
-// instant across the instance.
-func buildRunManifest(cfg BackupConfig, db Database, run BackupRun) RunManifest {
+// buildRunManifest is the restore point of a run with several databases. The
+// snapshot block is the claim the run makes about the instant it read, and the
+// consistency line says the same thing in a sentence.
+func buildRunManifest(cfg BackupConfig, db Database, run BackupRun, snapshot *engine.MySQLSnapshot) RunManifest {
 	manifest := RunManifest{
 		RunID:       run.ID,
 		ConfigID:    cfg.ID,
@@ -401,6 +427,17 @@ func buildRunManifest(cfg BackupConfig, db Database, run BackupRun) RunManifest 
 		FinishedAt:  run.FinishedAt,
 		Consistency: "each database is its own snapshot; the databases of this run were not read at one instant",
 	}
+	if snapshot != nil {
+		info := snapshot.Info()
+		manifest.Snapshot = &info
+		if info.Consistent {
+			manifest.Consistency = fmt.Sprintf(
+				"one read view: every database of this run was read from the same snapshot at %s position %d",
+				info.Position.File, info.Position.Offset)
+		} else {
+			manifest.Consistency = "each database was opened in its own read view; the login could not take FLUSH TABLES WITH READ LOCK, so the databases are not one instant"
+		}
+	}
 	for _, obj := range run.Objects {
 		manifest.Databases = append(manifest.Databases, ManifestDatabase{
 			Database: obj.Database,
@@ -411,6 +448,7 @@ func buildRunManifest(cfg BackupConfig, db Database, run BackupRun) RunManifest 
 			Start:    obj.Start,
 			End:      obj.End,
 			Schema:   obj.Schema,
+			Snapshot: obj.Snapshot,
 		})
 	}
 	return manifest
@@ -582,7 +620,7 @@ func (a *App) openRunObject(ctx context.Context, id, database string) (io.ReadCl
 	if err != nil {
 		return nil, "", err
 	}
-	format := engine.Format{Name: codec, CompressInPipeline: codec == "mysql-sql" || codec == "mariadb-sql"}
+	format := engine.Format{Name: codec, CompressInPipeline: engine.CompressedInPipeline(codec)}
 	plain, err := backup.OpenStored(a.master, format, run.Encrypted, body)
 	if err != nil {
 		body.Close()
@@ -1059,15 +1097,27 @@ func (a *App) restoreOnce(ctx context.Context, run BackupRun, source string, tar
 		SSL:      target.SSL,
 		Parallel: target.Parallel,
 	}
-	format := engine.Format{Name: run.Codec, CompressInPipeline: run.Codec == "mysql-sql" || run.Codec == "mariadb-sql"}
-	if err := engine.Restore(ctx, src, format, body); err != nil {
+	src.Verify = target.Verify
+	format := engine.Format{Name: run.Codec, CompressInPipeline: engine.CompressedInPipeline(run.Codec)}
+	report, err := engine.Restore(ctx, src, format, body)
+	if err != nil {
 		return "", err
+	}
+	if !report.Empty() {
+		line := fmt.Sprintf("tables=%d rows=%d", report.Tables, report.Rows)
+		if report.Digest != "" {
+			line += " digest=" + report.Digest
+		}
+		if report.Detail != "" {
+			line += "; " + report.Detail
+		}
+		return line, nil
 	}
 	if !target.Verify {
 		return "", nil
 	}
-	report, err := verifyRestore(ctx, src)
-	return report, err
+	probe, err := verifyRestore(ctx, src)
+	return probe, err
 }
 
 func clampRestoreParallel(codec string, target *RestoreTarget) {
@@ -1078,7 +1128,7 @@ func clampRestoreParallel(codec string, target *RestoreTarget) {
 
 func restoreEngine(codec string) (string, error) {
 	switch codec {
-	case "mysql-sql", "mariadb-sql", "pg-custom", "mongo-archive":
+	case "mysql-sql", "mariadb-sql", "mysql-native", "mariadb-native", "pg-custom", "mongo-archive":
 		return restoreEngineName(codec), nil
 	default:
 		if strings.HasPrefix(codec, "pg-base") {
@@ -1090,9 +1140,9 @@ func restoreEngine(codec string) (string, error) {
 
 func restoreEngineName(codec string) string {
 	switch codec {
-	case "mysql-sql":
+	case "mysql-sql", "mysql-native":
 		return engine.MySQL
-	case "mariadb-sql":
+	case "mariadb-sql", "mariadb-native":
 		return engine.MariaDB
 	case "mongo-archive":
 		return engine.MongoDB
