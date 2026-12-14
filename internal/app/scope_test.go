@@ -225,7 +225,7 @@ func TestPhysicalPlanRefusesMoreThanOneDatabase(t *testing.T) {
 func TestRunManifestNamesEveryDatabase(t *testing.T) {
 	finished := time.Now().UTC()
 	run := BackupRun{
-		ID: "run-1", ConfigID: "cfg-1", DatabaseID: "db-1",
+		ID: "run-1", ConfigID: "cfg-1", DatabaseID: "db-1", Method: "logical",
 		StartedAt: finished.Add(-time.Minute), FinishedAt: &finished,
 		Objects: []RunObject{
 			{Database: "shop", Key: "backups/db-1/x/shop.sql.zst", Bytes: 10, SHA256: "aa", Codec: "mysql-sql",
@@ -241,7 +241,7 @@ func TestRunManifestNamesEveryDatabase(t *testing.T) {
 	}
 	text := string(body)
 	for _, want := range []string{
-		`"runId":"run-1"`, `"database":"shop"`, `"database":"crm"`,
+		`"runId":"run-1"`, `"method":"logical"`, `"database":"shop"`, `"database":"crm"`,
 		`"bytes":10`, `"sha256":"aa"`, `"binlog.000003"`, `"uuid:1-9"`,
 		"each database is its own snapshot",
 	} {

@@ -14,7 +14,7 @@ dmsx process
    Gin HTTP API, scheduler, embedded pages
    SQLite metadata repo + master key
    │
-   ├── database client tools (mysqldump, pg_dump, pg_basebackup, mongodump, gh-ost)
+   ├── MySQL / MariaDB protocol writer (logical dumps); client tools (pg_dump, pg_basebackup, mongodump, mysqldump fallback, gh-ost)
    ├── restic (file snapshots)
    ├── SSH command execution on a database host (xtrabackup, xbstream)
    └── storage (filesystem, S3, GCS, Azure, OSS, Swift, SSH, Qiniu)
@@ -22,7 +22,7 @@ dmsx process
 
 - One process. There is no worker, no separate admin service, and no internal PostgreSQL.
 - The metadata repo in `DMSX_DATA` remembers connections, plans and outcomes. Backup payloads are not rows in that database.
-- Database client tools come from the machine, or from the container image. dmsx does not ship a copy of every server version. The package script embeds the official gh-ost release into the dmsx executable.
+- Database client tools come from the machine, or from the container image. dmsx does not ship a copy of every server version. MySQL and MariaDB logical dumps are written in-process over the protocol; the client tools stay for the per-plan fallback and for the other engines. The package script embeds the official gh-ost release into the dmsx executable.
 - Backups run from this process over the network, or through an SSH local port forward. A MySQL physical backup is the exception: `xtrabackup` reads and writes the server's own files, so dmsx starts it on the database host over SSH and keeps only its stdout. Nothing of dmsx is installed on the database host.
 
 ## Layout
@@ -52,7 +52,9 @@ A connection is one instance. The databases it covers are a selection on it (`Da
 
 `POST /api/databases/:id/discover` asks the server for the databases the stored login can reach: `SHOW DATABASES` on MySQL and MariaDB, `pg_database` without the templates on PostgreSQL, and `listDatabases` through `mongosh` on MongoDB. The catalog trims the answer to that login's grants, so a limited account lists only its own databases. System databases (`information_schema`, `performance_schema`, `mysql`, `sys`; `template0`, `template1`, `postgres`; `admin`, `local`, `config`) come back on a separate list that the console folds away as not selectable, and `validateConnection` and `validateConfig` refuse them, so an API call cannot put one into a scope or a plan.
 
-A due plan starts one backup. A plan names its own databases, and an empty list means the connection scope. The run dumps one database at a time, so each database is its own snapshot: dmsx does not take a global read lock and does not claim one instant across the instance. The native tool writes to a pipe. Plain SQL is compressed with zstd in that pipe. An optional AES-GCM stream seals the bytes. Storage reads the pipe and uploads it. A slow upload stalls the dump. The disk does not hold a second full copy.
+A due plan starts one backup. A plan names its own databases, and an empty list means the connection scope. A MySQL or MariaDB logical plan reads every database it covers from one read view: `FLUSH TABLES WITH READ LOCK` holds writes off while each worker connection opens a consistent snapshot, the binary log position and the GTID set are read while those views exist, and the lock is released. The manifest records the lock, the position and the GTID set in one sentence. A login without `RELOAD` cannot take the lock: the run still happens, the views open one after another, and `consistent` in the manifest is false. Non-transactional tables (MyISAM and the like) are outside the read view and are listed by name. A PostgreSQL or MongoDB run dumps one database at a time, so each database is its own snapshot, and for those engines dmsx claims no single instant across the instance. The native writer streams table by table into one pipe. Plain SQL is compressed with zstd in that pipe. An optional AES-GCM stream seals the bytes. Storage reads the pipe and uploads it. A slow upload stalls the dump. The disk does not hold a second full copy.
+
+Three parallelism-shaped fields stay separate and named for what they mean: a plan's `dumpWorkers` is how many tables one native MySQL or MariaDB dump reads at once, a run's `sharedRun` marks that the run shared its databases with another backup, and a restore target's `parallel` is `pg_restore -j`. Only `parallel` belongs to a restore; the other two never share its name.
 
 A run stores one object per database. One database keeps the key `backups/<connectionID>/<stamp>_<runID>.sql.zst`. Several databases put each object under `backups/<connectionID>/<stamp>_<runID>/<database>.sql.zst` and add one `manifest.json` beside them, recording each database's key, bytes, SHA-256 and the log position read before and after that dump (`SHOW BINARY LOG STATUS` or `SHOW MASTER STATUS` plus `gtid_executed` on MySQL, `pg_current_wal_lsn()` on PostgreSQL). The position is read through the same login, so a backup user that may not read the log records the reason instead, and the backup still runs. `mysqldump --databases` is not used, so a single database's object carries no `CREATE DATABASE` or `USE` and restores into another database name.
 
@@ -60,7 +62,7 @@ Retention and deletion work on a run: the objects of every database, the manifes
 
 Engines:
 
-- MySQL and MariaDB logical: `mysqldump` / `mariadb-dump`, SQL, pipeline zstd
+- MySQL and MariaDB logical: dmsx's own MySQL-protocol writer and restorer (`mysql-native` / `mariadb-native`, the default). `mysqldump` / `mariadb-dump` remain as a per-plan fallback (`dumpTool: client`). Plain SQL is compressed with zstd in the pipeline.
 - MySQL physical: `xtrabackup --backup --stream=xbstream` on the database host, codec `mysql-xbstream`, pipeline zstd. Full only.
 - PostgreSQL logical: `pg_dump -Fc`
 - PostgreSQL physical: `pg_basebackup` tar on stdout, including the WAL fetched for that base backup. A reconstructed `backup_manifest` sidecar enables PG 17+ incremental chains (`full_incr` plans).
@@ -76,7 +78,7 @@ What the operator can do with a finished backup:
 - delete the record and the objects it owns
 - restore MySQL, MariaDB, PostgreSQL custom dumps and MongoDB archives into a target that is not saved. A run with several databases asks which one to restore, and only that database is written. A PostgreSQL custom restore leaves ownership and grants to the restoring role, and skips extension and user-mapping entries. It streams: one pass of `pg_restore -l` builds the object list, and a second pass loads it with `-L`, which reads the archive from standard input. Only `-j` needs a seekable archive, and that path stages the dump under `DMSX_DATA/.staging` after checking the free space and removes it when the load ends.
 - leave a PostgreSQL physical base backup as a tar download
-- restore a MySQL physical backup into a data directory on the host: `xbstream -x` then `xtrabackup --prepare`. The target directory must be absent or empty; dmsx refuses one that holds files and deletes nothing. With a port, dmsx starts a second server on the copy (`--no-defaults`, loopback, `--mysqlx=0`, its own socket/pid/log inside the directory), reads each table's `COUNT(*)` and `CHECKSUM TABLE` through an SSH forward, keeps them in the restore report, and stops that server by its pid file. The copy stays on disk.
+- restore a MySQL physical backup into a data directory on the host: `xbstream -x` then `xtrabackup --prepare`. The target directory must be absent or empty; dmsx refuses one that holds files and deletes nothing. When the request also gives a port and sets `verify`, dmsx starts a second server on the copy (`--no-defaults`, loopback, `--mysqlx=0`, its own socket/pid/log inside the directory), reads each table's `COUNT(*)` and `CHECKSUM TABLE` through an SSH forward, keeps them in the restore report, and stops that server by its pid file. Without both, the restore stops after prepare and the report says no server was started. The copy stays on disk.
 
 A plan can be hourly, daily, weekly, monthly or cron. Retention is a count, a time window, or GFS. A failed plan retries until its limit. Deleting a database deletes its plans, its backup records, its backup objects, its archive jobs and its WAL segments.
 
@@ -90,7 +92,7 @@ Physical plans can enable WAL archiving with `pg_receivewal`. Completed segments
 
 A file plan names directories on the machine that runs dmsx, a storage destination, a schedule and a retention policy. The plan owns one restic repository inside that storage at `dmsx-files/<planID>`, so a retention run on one plan cannot forget another plan's snapshots.
 
-`internal/filebackup` is a thin client over the binary: it builds the environment (`RESTIC_REPOSITORY`, `RESTIC_PASSWORD_FILE`, `RESTIC_CACHE_DIR`, the backend credentials) and passes the subcommand and its flags. A release carries restic itself — `scripts/package.sh` embeds the official binary, the first run unpacks it under `<DMSX_DATA>/.staging/tools`, and `DMSX_RESTIC`, a copy beside the executable and `PATH` are the fallbacks — so no machine has to install it. When nothing provides restic, `/api/files/tool` reports that instead of failing, with the reason. The repository password is generated when the plan is saved or supplied to open an existing repository, sealed with `master.key`, and written to a mode `0600` file for one call. It never reaches an argument.
+`internal/filebackup` is a thin client over the binary: it builds the environment (`RESTIC_REPOSITORY`, `RESTIC_PASSWORD_FILE`, `RESTIC_CACHE_DIR`, the backend credentials) and passes the subcommand and its flags. A release carries restic itself — `scripts/package.sh` embeds the official binary, the first run unpacks it under `<DMSX_DATA>/.staging/tools`, and `DMSX_RESTIC`, a copy beside the executable and `PATH` are the fallbacks — so no machine has to install it. The container image is the one build that does not embed it: the `Dockerfile` installs restic with `apt` and builds without the `resticembed` tag, so `PATH` finds the distribution package (or `DMSX_RESTIC` points elsewhere). When nothing provides restic, `/api/files/tool` reports that instead of failing, with the reason. The repository password is generated when the plan is saved or supplied to open an existing repository, sealed with `master.key`, and written to a mode `0600` file for one call. It never reaches an argument.
 
 A backup is `restic backup --json`. The JSON lines carry the progress (files done, bytes done, the files being read) and end with a summary holding the snapshot id and how much was added to the repository. Exit code 3 means the snapshot exists and some source files could not be read; the run is recorded as `partial` with those files named, never as `success`. A run that is interrupted exits 130 and creates no snapshot.
 
@@ -100,11 +102,13 @@ A check is `restic check`, and `--read-data-subset=N%` reads and decrypts that s
 
 ## Short-lived files
 
-Every client credential file, tool work directory and staged archive is created through `internal/scratch`, whose root is `<DMSX_DATA>/.staging`. That covers the MySQL and MariaDB `--defaults-file`, the PostgreSQL `pgpass`, the gh-ost work directory and socket, the stage for a parallel restore, and the restic password file. Each one is removed by the call that needed it. A helper that asks before the root is set fails instead of falling back to the system temp directory.
+Every client credential file, tool work directory and staged archive is created through `internal/scratch`, whose root is `<DMSX_DATA>/.staging`. That covers the MySQL and MariaDB `--defaults-file`, the PostgreSQL `pgpass`, the gh-ost work directory and socket, the MongoDB scratch directory, the stage for a parallel restore, the cold query DuckDB spill directory, and the restic password file. Embedded tool binaries unpack once into `<DMSX_DATA>/.staging/tools`. Each call removes what it created. A helper that asks before the root is set fails instead of falling back to the system temp directory. The one tree kept across calls is the restic cache under `<DMSX_DATA>/cache/restic`, which `TrimCache` holds under 512 MiB; backups run with `--no-cache`.
 
 ## Sign-in
 
 The operator password is hashed in the metadata repo. The browser keeps an HttpOnly session cookie. The password is not an environment variable and not a line in a config file. `master.key` encrypts stored connection secrets and backup streams. It is not the sign-in password.
+
+The first-run setup accepts a local request without a header. A container's published port reaches dmsx from the Docker bridge, not loopback, so a container's first setup carries a one-time token: `DMSX_SETUP_TOKEN` is set on the container and the request sends it as `X-DMSX-Setup-Token`. The token authorizes only the setup call while no operator password exists; once one exists `/api/setup` refuses every request and the variable can be removed. Without the variable, only a loopback request can initialize the operator.
 
 ## Notifications and health
 

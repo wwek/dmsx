@@ -160,7 +160,7 @@ func (a *App) validateConfig(ctx context.Context, in *BackupConfig) error {
 		// parallelism; clearing them stops a plan switched from logical from
 		// carrying stale settings into the physical path.
 		in.DumpTool = ""
-		in.Parallel = 0
+		in.DumpWorkers = 0
 		if db.Engine != engine.PostgreSQL && db.Engine != engine.MySQL {
 			return fmt.Errorf("physical backup runs for PostgreSQL and MySQL; MariaDB and MongoDB use a logical dump")
 		}

@@ -5,7 +5,7 @@ that runs dmsx, using restic as the engine. It also clears the last place where
 a restore wrote a whole dump to the local disk.
 
 The plan for the milestone is in `docs/plan.md` (4.3 and M4). The external tool
-facts it rests on are in `docs/reference-external-tools.md` (3.2.1 for
+facts it rests on are in `docs/reference-external-tools.md` (3.3 for
 `pg_restore`, 4.1 and 4.1.1 for restic).
 
 ## What is in the tree
@@ -24,7 +24,10 @@ against that release's `SHA256SUMS`, and embeds it with the `resticembed` build
 tag; the first run unpacks it under `<DMSX_DATA>/.staging/tools` as a file named
 after its checksum and runs that copy. restic is looked for at `DMSX_RESTIC`,
 then the embedded copy, then a `restic` beside the executable, then `PATH`, so a
-build from source still works with a system restic. `GET /api/files/tool` is the
+build from source still works with a system restic. The container image is the
+one build that does not embed it: the root `Dockerfile` installs restic with
+`apt` and builds without the `resticembed` tag, so `PATH` supplies that copy.
+`GET /api/files/tool` is the
 capability probe: `available` with `path`, `version` and `minimum`, or
 `available: false` with a `reason` that names what is missing — this build
 carries no restic, `DMSX_RESTIC` is unset, no restic is on `PATH`. A plan that is

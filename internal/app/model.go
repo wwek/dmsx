@@ -198,9 +198,10 @@ type BackupConfig struct {
 	// DumpTool picks the MySQL logical writer: empty or "native" is dmsx's own
 	// dump, "client" runs mysqldump or mariadb-dump.
 	DumpTool string `json:"dumpTool,omitempty"`
-	// Parallel is how many tables a logical MySQL dump reads at once. 0 uses
-	// the default.
-	Parallel int `json:"parallel,omitempty"`
+	// DumpWorkers is how many tables one native MySQL or MariaDB dump reads at
+	// once. 0 uses the default. It is not a restore's pg_restore -j; that one
+	// is RestoreTarget.Parallel.
+	DumpWorkers int `json:"dumpWorkers,omitempty"`
 	// WalEnabled starts pg_receivewal for this plan's database after the first
 	// successful physical backup. Segments upload under wal/{databaseId}/.
 	WalEnabled bool `json:"walEnabled,omitempty"`
@@ -257,9 +258,10 @@ type BackupRun struct {
 	// QueuedAt is when the operator asked for this run. StartedAt is when the
 	// database's lane was granted, which is later when another task held it.
 	QueuedAt time.Time `json:"queuedAt,omitempty"`
-	// Parallel is set when this run shared its databases with another backup,
-	// which happens only when both plans allow it.
-	Parallel bool `json:"parallel,omitempty"`
+	// SharedRun is set when this run shared its databases with another backup,
+	// which happens only when both plans allow it. It is not the plan's
+	// DumpWorkers and not a restore's Parallel.
+	SharedRun bool `json:"sharedRun,omitempty"`
 }
 
 // RunObject is one stored object of a backup run and the database it holds.
@@ -324,6 +326,8 @@ type RestoreTarget struct {
 	// required when the run holds more than one, and ignored when it holds one.
 	SourceDatabase string `json:"sourceDatabase,omitempty"`
 	// Parallel is pg_restore -j. Values above 1 stage the dump to a temp file.
+	// Only a restore uses this name: the plan's native dump workers are
+	// BackupConfig.DumpWorkers and a run's shared marker is BackupRun.SharedRun.
 	Parallel int `json:"parallel,omitempty"`
 	// Verify runs a post-restore probe and records a short report.
 	Verify bool `json:"verify,omitempty"`

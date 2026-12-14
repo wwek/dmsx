@@ -67,6 +67,8 @@ const en: Messages = {
     title: 'Move the database off the disk.',
     subtitle: 'Gin API and a built console. Dump stdout goes straight into compression and object storage.',
     alert: '{n} databases unreachable: {names}',
+    stalePlan: 'Backup plan stale: {name} ({database}) · last success: {lastSuccess}',
+    staleNever: 'never',
     setupTitle: 'Connect a database',
     setupBody: 'Backup, archive, and large-table DDL live inside a database. Storage is the shared destination.',
     setupDatabase: 'Add a database',
@@ -382,6 +384,7 @@ const en: Messages = {
     events: {
       BACKUP_SUCCESS: 'Backup succeeded',
       BACKUP_FAILED: 'Backup failed',
+      BACKUP_STALE: 'Backup stale',
       HEALTH_UNAVAILABLE: 'Database unavailable',
       HEALTH_AVAILABLE: 'Database recovered',
       RESTORE_SUCCESS: 'Restore succeeded',

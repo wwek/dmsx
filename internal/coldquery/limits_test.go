@@ -11,7 +11,17 @@ import (
 	"time"
 
 	"dmsx/internal/archive"
+	"dmsx/internal/scratch"
 )
+
+// useScratchRoot points the shared scratch root at dir for one test and
+// restores whatever was configured before it.
+func useScratchRoot(t *testing.T, dir string) {
+	t.Helper()
+	previous := scratch.Root()
+	scratch.Use(dir)
+	t.Cleanup(func() { scratch.Use(previous) })
+}
 
 func writeLargeParquet(t *testing.T, path string, rows int, noteBytes int) {
 	t.Helper()
@@ -44,10 +54,10 @@ func writeLargeParquet(t *testing.T, path string, rows int, noteBytes int) {
 	}
 }
 
-func TestQueryUsesDataDirStagingAndDefaultMemoryLimit(t *testing.T) {
+func TestQueryUsesScratchRootAndDefaultMemoryLimit(t *testing.T) {
 	dir := t.TempDir()
-	dataDir := filepath.Join(dir, "data")
-	t.Setenv("DMSX_DATA", dataDir)
+	staging := filepath.Join(dir, "data", ".staging")
+	useScratchRoot(t, staging)
 	path := filepath.Join(dir, "small.parquet")
 	writeLargeParquet(t, path, 2, 8)
 
@@ -61,7 +71,6 @@ func TestQueryUsesDataDirStagingAndDefaultMemoryLimit(t *testing.T) {
 	if len(rows) != 1 {
 		t.Fatalf("rows %v", rows)
 	}
-	staging := filepath.Join(dataDir, ".staging")
 	info, err := os.Stat(staging)
 	if err != nil || !info.IsDir() {
 		t.Fatalf("staging directory %s: %v", staging, err)
@@ -91,8 +100,7 @@ func TestQueryUsesDataDirStagingAndDefaultMemoryLimit(t *testing.T) {
 
 func TestQueryFailsWithReadableErrorOverMemoryLimit(t *testing.T) {
 	dir := t.TempDir()
-	dataDir := filepath.Join(dir, "data")
-	t.Setenv("DMSX_DATA", dataDir)
+	useScratchRoot(t, filepath.Join(dir, "data", ".staging"))
 	path := filepath.Join(dir, "big.parquet")
 	writeLargeParquet(t, path, 150000, 512)
 
@@ -111,6 +119,8 @@ func TestQueryFailsWithReadableErrorOverMemoryLimit(t *testing.T) {
 
 func TestSpillFilesStayInStagingDirectory(t *testing.T) {
 	dir := t.TempDir()
+	// The explicit override wins over the shared scratch root.
+	useScratchRoot(t, filepath.Join(dir, "other-scratch"))
 	staging := filepath.Join(dir, "data", ".staging")
 	db, _, tempDir, err := openConfigured(context.Background(), Request{
 		StagingDir:       staging,
@@ -121,6 +131,9 @@ func TestSpillFilesStayInStagingDirectory(t *testing.T) {
 	}
 	defer os.RemoveAll(tempDir)
 	defer db.Close()
+	if !strings.HasPrefix(tempDir, staging+string(os.PathSeparator)) {
+		t.Fatalf("temp directory %q is not under the explicit staging directory %q", tempDir, staging)
+	}
 	if _, err := db.Exec("SET threads=1"); err != nil {
 		t.Fatal(err)
 	}
@@ -160,5 +173,17 @@ func TestSpillFilesStayInStagingDirectory(t *testing.T) {
 		default:
 			time.Sleep(2 * time.Millisecond)
 		}
+	}
+}
+
+func TestQueryRefusesWithoutScratchRootOrOverride(t *testing.T) {
+	useScratchRoot(t, "")
+	if _, err := resolveStagingDir(Request{}); err == nil {
+		t.Fatal("a cold query ran without a scratch root or an explicit staging directory")
+	} else if !strings.Contains(err.Error(), "scratch root is not set") {
+		t.Fatalf("error does not name the missing scratch root: %v", err)
+	}
+	if dir, err := resolveStagingDir(Request{StagingDir: t.TempDir()}); err != nil || dir == "" {
+		t.Fatalf("explicit staging directory was refused: %q %v", dir, err)
 	}
 }

@@ -33,9 +33,11 @@ export function OverviewPage({ databases, storages, configs, runs, stalePlans, h
     <>
       {stalePlans.map((plan) => (
         <p className="alert" key={plan.configId}>
-          {locale === 'zh'
-            ? `备份计划已过期：${plan.name}（${plan.databaseName}）· 最近成功：${plan.lastSuccessAt ? when(plan.lastSuccessAt) : '从未成功'}`
-            : `Backup plan stale: ${plan.name} (${plan.databaseName}) · last success: ${plan.lastSuccessAt ? when(plan.lastSuccessAt) : 'never'}`}
+          {format(t.overview.stalePlan, {
+            name: plan.name,
+            database: plan.databaseName,
+            lastSuccess: plan.lastSuccessAt ? when(plan.lastSuccessAt) : t.overview.staleNever,
+          })}
         </p>
       ))}
       {down.length ? (

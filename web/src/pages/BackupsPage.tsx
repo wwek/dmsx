@@ -145,7 +145,7 @@ export function BackupsPage({
       physicalMode: data.method === 'physical' ? data.physicalMode || 'full' : '',
       physicalCodec: data.method === 'physical' ? data.physicalCodec || '' : '',
       dumpTool: canNativeDump && data.method !== 'physical' ? data.dumpTool || 'native' : '',
-      parallel: canNativeDump && data.method !== 'physical' ? Number(data.parallel || 0) : 0,
+      dumpWorkers: canNativeDump && data.method !== 'physical' ? Number(data.dumpWorkers || 0) : 0,
       walEnabled:
         data.method === 'physical' &&
         (form.elements.namedItem('walEnabled') as HTMLInputElement | null)?.checked === true,
@@ -260,7 +260,7 @@ export function BackupsPage({
             </label>
             <label>
               {t.backups.dumpWorkers}
-              <input name="parallel" type="number" min={0} max={16} defaultValue={edit?.parallel || 0} />
+              <input name="dumpWorkers" type="number" min={0} max={16} defaultValue={edit?.dumpWorkers || 0} />
             </label>
             <p className="muted">{t.backups.dumpToolHint}</p>
           </>

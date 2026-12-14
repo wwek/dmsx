@@ -1,6 +1,7 @@
 # dmsx 规划：整库备份 × 大表在线 DDL × 历史归档 × 文件流式备份
 
 版本 v1 · 2026-12-14 · 基线提交 `cfec044`（`Describe the filter rules and the deleted objects as they are`）
+2026-12-15 合并收口后按现状校订：M1–M4、M6 已落地。基线盘点与历史选型保留，与现状有出入的地方标了「现状（2026-12-15）」，变更记录见第 10 节。
 范围：规划。本文不含业务代码，不改变任何既有实现。
 
 ---
@@ -29,11 +30,13 @@
 | 3 文件备份 | **完全不存在**（全仓无 file/volume 备份概念，`grep` 命中 0） | 集成 restic，不自研分块/去重 |
 | 4 连接模型 | 一个连接死绑一个库；`SHOW DATABASES` 无实现；加库是手输字符串 | 自研（元数据模型是 dmsx 自己的），升级为实例 + 多库作用域 |
 
-一个额外发现：现存的"流式"承诺在**备份上传**路径上成立，但在**PostgreSQL 逻辑恢复**路径上不成立——`pg_restore` 前会把整份 dump 落到系统临时目录（`internal/engine/postgres.go:171`）。这条属于目标 3 的欠账，本文一并纳入。
+一个额外发现：现存的"流式"承诺在**备份上传**路径上成立，但在**PostgreSQL 逻辑恢复**路径上不成立——`pg_restore` 前会把整份 dump 落到系统临时目录（`internal/engine/postgres.go:171`）。这条属于目标 3 的欠账，本文一并纳入。（2026-12-15 现状：M4 已清掉，PG 逻辑恢复默认两遍读存储、从 stdin 加载；只有 `-j` 暂存到 `DMSX_DATA/.staging`，见 2.2。）
 
 ---
 
 ## 2. 现状盘点（带证据）
+
+> 本节是基线 `cfec044` 的盘点，作为选型证据保留。M1–M4、M6 已落地（见第 5 节、第 10 节和 `docs/architecture.md`）；每一小节末尾的「现状（2026-12-15）」只写与基线不同的地方。
 
 ### 2.1 进程形态与分层
 
@@ -48,17 +51,20 @@
 
 ### 2.2 整库备份：走哪个客户端工具、是否真流式、产物与恢复
 
-**工具**：全部 shell out 到本机客户端，不自研 dump。
+**工具**：基线时全部 shell out 到本机客户端，不自研 dump。（2026-12-15 现状：MySQL / MariaDB 逻辑备份与恢复已改为 dmsx 自研写入器与执行器，默认 codec 为 `mysql-native` / `mariadb-native`；`mysqldump` / `mariadb-dump` 只在计划的 `dumpTool: client` 备用模式下使用。其余引擎仍 shell out，MySQL 物理在数据库主机上经 SSH 跑 `xtrabackup`。）
 
 | 引擎 | 工具 | 位置 |
 | --- | --- | --- |
-| MySQL | `mysqldump` | `internal/engine/mysql.go:12-44` |
-| MariaDB | `mariadb-dump` | 同上（`maria=true`） |
+| MySQL 逻辑（默认） | dmsx 自研写入器 / 恢复执行器（`mysql-native`） | `internal/engine/mysqldumpnative.go`、`internal/engine/mysqlrestorenative.go` |
+| MySQL 逻辑（备用） | `mysqldump` / `mysql`（`dumpTool: client`） | `internal/engine/mysql.go` |
+| MariaDB 逻辑（默认） | dmsx 自研写入器 / 恢复执行器（`mariadb-native`） | 同 MySQL（`maria=true`） |
+| MariaDB 逻辑（备用） | `mariadb-dump` / `mariadb`（`dumpTool: client`） | `internal/engine/mysql.go`（`maria=true`） |
+| MySQL 物理 | `xtrabackup --backup --stream=xbstream`（数据库主机上经 SSH） | `internal/engine/mysql_physical.go` |
 | PostgreSQL 逻辑 | `pg_dump -Fc` | `internal/engine/postgres.go`（`dumpPostgresLogical`） |
 | PostgreSQL 物理 | `pg_basebackup --pgdata=- --format=tar` | `internal/engine/postgres.go`（`dumpPostgresPhysical`） |
 | MongoDB | `mongodump --archive --gzip` | `internal/engine/mongo.go` |
 
-工具查找顺序：`DMSX_<NAME>` 环境变量 → `exec.LookPath`（`internal/engine/engine.go:110-120`）。gh-ost 额外多两级：内嵌二进制 → 可执行文件同目录（`internal/onlineddl/tool.go:11-28`）。
+工具查找顺序：`DMSX_<NAME>` 环境变量 → `exec.LookPath`（`internal/engine/engine.go`）。gh-ost 额外多两级：内嵌二进制（解包到 `<DMSX_DATA>/.staging/tools`，`internal/onlineddl/ghost_embed.go`）→ 可执行文件同目录（`internal/onlineddl/tool.go`）。restic 顺序是 `DMSX_RESTIC` → 内嵌副本 → 可执行文件同目录 → `PATH`。
 
 **是否真流式（本机不落完整中间文件）**：是，且是刻意设计。
 
@@ -69,26 +75,28 @@
 - S3/七牛按 16 MiB 一块、1000 块换对象、最后写 `.parts` manifest（`internal/storage/chunk.go:16-27`，`s3.go:152-176`）。
 - 仓库级护栏：`AGENTS.md:19`"A backup byte does not get written to a staging file on the way to storage"，并有 `internal/backup/pipeline_test.go`、`stream_test.go` 守着。
 
-**但有一处例外（见 2.6）**：PostgreSQL 逻辑恢复会把整份 dump 落到 `os.MkdirTemp`（`internal/engine/postgres.go:171-183`），注释写明"`-L` and `-j` both need a seekable archive"。也就是说**无论是否并行，PG 逻辑恢复都先落一份完整副本**。备份路径干净，恢复路径不干净。
+**基线时的例外（2026-12-15 已清掉）**：基线时 PostgreSQL 逻辑恢复会把整份 dump 落到 `os.MkdirTemp`（`internal/engine/postgres.go:171-183`），注释写明"`-L` and `-j` both need a seekable archive"。**现状（2026-12-15）**：PG 逻辑恢复默认是流式的——第一遍 `pg_restore -l` 从存储读到 TOC，第二遍用 `-L` 让归档走标准输入，不落整份副本；只有 `-j>1`（并行恢复）需要可 seek 的归档，才暂存到 `DMSX_DATA/.staging/pgrestore-*`（先做剩余空间检查，加载结束即删）。备份与恢复默认路径都不落完整副本。
 
-同类小落盘（可接受，但要记账）：MySQL 客户端凭据 `os.MkdirTemp("", "dmsx-mycnf-*")`（`mysql.go:101`）、DDL 凭据 `dmsx-ddl-*`（`onlineddl/ddl.go:212`）、`.pgpass` `dmsx-pgpass-*`（`postgres.go:272`）、gh-ost 工作目录（`ddl.go:122`）、内嵌 gh-ost 释放目录（`onlineddl/ghost_embed.go:24-40`，落在用户缓存目录）。这些都是 KB 级且用后即删，但它们和"任何东西都不写 `/tmp`、不写仓库外"的仓库规则（`AGENTS.md:32`）字面冲突，属于要清的技术债而不是可靠性问题。
+**同类小落盘**：基线时散落在系统临时目录与用户缓存目录（`os.MkdirTemp("", "dmsx-mycnf-*")`、`dmsx-ddl-*`、`dmsx-pgpass-*`、gh-ost 工作目录、内嵌 gh-ost 用户缓存目录），与"任何东西都不写 `/tmp`、不写仓库外"的仓库规则（`AGENTS.md`）字面冲突。**现状（2026-12-15）**：这些全部改走 `internal/scratch`，根是 `<DMSX_DATA>/.staging`——MySQL/MariaDB `--defaults-file`、DDL 凭据、`.pgpass`、gh-ost 工作目录、PG 并行恢复暂存、Mongo 临时目录、restic 口令文件、冷查 DuckDB spill 目录都在这里；内嵌 gh-ost 与 restic 解到 `<DMSX_DATA>/.staging/tools`；每份都由使用的调用删除。`internal/scratch` 未设置根时直接报错，不回退到系统临时目录。长期留在数据目录下的只有 restic 校验/恢复缓存 `<DMSX_DATA>/cache/restic`（`TrimCache` 限 512 MiB，见 P9）。
 
 **产物格式与恢复路径**：
 
 | codec | 扩展名 | 可恢复方式 |
 | --- | --- | --- |
-| `mysql-sql` / `mariadb-sql` | `.sql.zst`（+`.enc`） | `mysql` / `mariadb` 客户端吃 stdin（`engine/mysql.go:83-96`）<br>**2026-12-14 起**：默认 codec 改为 `mysql-native` / `mariadb-native`（dmsx 自研写入与执行器），上面一行保留为备用模式，见第 10 节 |
-| `pg-custom` | `.dump` | `pg_restore`（先落盘，见上） |
+| `mysql-native` / `mariadb-native` | `.sql.zst`（+`.enc`） | **2026-12-14 起默认**：dmsx 自研写入与恢复执行器，从 stdin 读、`verify` 打开时逐表比对行数与行摘要（见第 10 节） |
+| `mysql-sql` / `mariadb-sql` | `.sql.zst`（+`.enc`） | 备用模式：`mysql` / `mariadb` 客户端吃 stdin（`dumpTool: client`） |
+| `mysql-xbstream` | `.xbstream`（管道 zstd 后） | MySQL 物理：`xbstream -x` + `xtrabackup --prepare` 到数据目录；给了端口且打开 `verify` 才在副本上起第二个实例读行数与校验和（`internal/app/mysql_physical.go`） |
+| `pg-custom` | `.dump` | `pg_restore`：默认两遍读存储、归档走 stdin（不落盘）；只有 `-j>1` 暂存到 `DMSX_DATA/.staging/pgrestore-*`，用完即删 |
 | `mongo-archive` | `.archive.gz` | `mongorestore --archive` |
-| `pg-base` | `.tar` | **只能下载**，不允许 pipe 回活库（`engine/engine.go:71-84`，`internal/app/jobs.go:1003-1014`） |
+| `pg-base` | `.tar` | **只能下载**，不允许 pipe 回活库（`engine/engine.go:71-84`，`internal/app/jobs.go`） |
 
 加密流头 `DMSXBK01`（`internal/streamcrypt/stream.go`）。恢复目标口令"用完即弃、不入库"（`AGENTS.md:22`，`internal/app/model.go:164-175` 的 `RestoreTarget` 不落库）。
 
-**恢复演练**：有，但只有 MySQL 一路。`e2e/e2e_test.go:330` `TestMySQLBackupRestoreRoundTrip` 做真恢复：建 `shop_restored`、恢复、校验报表 `tables=2`、逐行校验 12000 行内容、校验被排除的表没被恢复、校验目标口令没被留存，并用受限备份用户再跑一遍。提交 `06ed4f0`。
-**缺**：PostgreSQL / MongoDB 的恢复演练 0 覆盖；无"定时演练"产品功能（Databasus 有，见 3.2）。
+**恢复演练**：基线时只有 MySQL 一路。`e2e/e2e_test.go:330` `TestMySQLBackupRestoreRoundTrip` 做真恢复：建 `shop_restored`、恢复、校验报表 `tables=2`、逐行校验 12000 行内容、校验被排除的表没被恢复、校验目标口令没被留存，并用受限备份用户再跑一遍。提交 `06ed4f0`。
+**现状（2026-12-15）**：e2e 已覆盖 MySQL / MariaDB 逻辑恢复往返（`e2e/logical_test.go`、`e2e/multidb_test.go`）、PostgreSQL 逻辑恢复（流式与并行，`e2e/pgrestore_test.go`）、MongoDB 备份/恢复/导出（`e2e/mongo_test.go`）、MySQL 物理恢复（`e2e/mysql_physical_test.go`）；文件快照恢复与校验见 `e2e/filebackup_test.go`。仍**没有**产品化的"定时演练"入口（Databasus 有，见 3.2）；M5 未落地。
 
-**恢复校验的深度**：只有对象数。`verifyRestore` 返回 `tables=N`（`internal/app/verify.go:9-25`），MySQL 查 `information_schema.tables` 计数，PG 查 `pg_tables` 计数。**不比对行数、不比对校验和**。
-（2026-12-14 起，MySQL/MariaDB 的自研恢复在 `verify` 打开时逐表比对行数与行摘要，见第 10 节。）
+**恢复校验的深度**：基线时只有对象数。`verifyRestore` 返回 `tables=N`（`internal/app/verify.go`），MySQL 查 `information_schema.tables` 计数，PG 查 `pg_tables` 计数。**不比对行数、不比对校验和**。
+**现状（2026-12-15）**：MySQL / MariaDB 自研恢复在 `verify` 打开时逐表比对行数与行摘要，对不上直接让恢复失败（`internal/engine/mysqlrestorenative.go`，见第 10 节）；PG 仍未在恢复时逐表比对行数；MySQL 物理恢复在给了端口且 `verify` 打开时读回每张表的 `COUNT(*)` 与 `CHECKSUM TABLE`，未给端口或不打开 `verify` 时只解包并 prepare、在报告里写明没有起实例。
 
 **其它已实现能力**：保留策略三种（TIME_PERIOD / COUNT / GFS，`internal/retention/retention.go:13-19`）、单次与总量体积上限（`MaxBackupSizeMB` / `MaxTotalSizeMB`，`internal/app/model.go:124-127`）、失败重试到上限、PG 物理增量链（`backup_manifest` 侧车）、`pg_receivewal` WAL 归档、通知（Email/Telegram/Slack/Discord/Teams/Mattermost/webhook）、健康探测、审计日志。
 
@@ -138,6 +146,8 @@
 - pt-osc 路径更糟：`ptArgs` 不传 `--no-drop-old-table`，而 pt-osc 的 `--drop-old-table` **默认是 yes**，也就是切完立刻删旧表（见 pt-osc 官方文档）。这条路完全没有回滚材料。
 - 也**不传 `--replica-server-id`**（`ddl.go:163-189`），gh-ost 默认 99999；官方文档明确要求并发迁移必须唯一。当前靠"没人并发"这个假设。
 
+**现状（2026-12-15，M2 已落地）**：默认 `--postpone-cut-over-flag-file`，拷完停在 `awaiting_cutover` 等人放行（`POST /api/ddl/runs/:id/cutover`）；超时以未切表失败并保留影子表；不再传 `--initially-drop-old-table`，发现残留 `_gho/_del` 拒绝启动；切表前比对行数与主键列校验和；提供 `POST /api/ddl/runs/:id/rollback`（不调 `--revert`）；每次运行用 `--replica-server-id` 派生唯一值；常见 ALTER 先试 `ALGORITHM=INSTANT` / `INPLACE, LOCK=NONE`；按"实例 + 库"加任务锁。细节在 `docs/architecture.md` 与 `README.zh-CN.md`。
+
 **与备份任务同时跑会不会互相干扰**：会，而且没有任何机制阻止。
 
 - `a.track(id, cancel)` 只按 job ID 记录取消函数（`internal/app/app.go:577-588`），不按库加锁。
@@ -163,6 +173,8 @@ PG 有一个相关但不同的能力：`IncludeSchemas []string` 是"在一个�
 
 结论：目标 4 是从零加能力，不是修 bug。
 
+**现状（2026-12-15，M1 已落地）**：`Database` 增加只读兼容的 `Scope.databases[]`，`Database` 字段保留为默认库；MySQL/MariaDB 走 `SHOW DATABASES`、PG 走 `pg_database`、Mongo 走 `listDatabases`；系统库硬排除；连接页可列出并勾选；一次运行产出每库一个对象 + `manifest.json`，恢复按库选。
+
 ### 2.6 文件备份：完全不存在
 
 `grep -rn "rsync|restic|kopia|borg|file backup|filesystem backup|FileBackup|volume"` 在 `internal/`、`web/src/`、`cmd/` 命中 **0**。README 只在"备份"语境讲数据库（`README.zh-CN.md:21-25`）。`storage` 包是"往哪写"，不是"备份什么"。
@@ -184,9 +196,10 @@ PG 有一个相关但不同的能力：`IncludeSchemas []string` 是"在一个�
 - **存储**：13 种类型 `LOCAL / S3 / GCS / AZURE_BLOB / OSS / SWIFT / SSH / QINIU / SFTP / FTP / GOOGLE_DRIVE / NAS / RCLONE`（`storage/store.go:14-27`）。本地存储是直写目标目录（`internal/storage/local.go:52`），键越界有校验（同文件 `28-49`）。冷查只能开 LOCAL 与 S3 系（S3/七牛/OSS/GCS），Azure/Swift/SSH 能存不能查（`architecture.md:85`）。
 - **调度**：HOURLY / DAILY / WEEKLY / MONTHLY / CRON（5 段），"从未跑过的计划立即视为到期"，无法触发的 cron（如 2 月 31 日）在保存时拒绝（`internal/schedule/schedule.go:14-30`，`schedule_test.go`）。调度循环 30s 一轮（`jobs.go:1028-1041`）。
 - **权限**：单人口令，bcrypt 哈希入库，HttpOnly cookie 会话，改口令使旧会话失效（`internal/app/auth.go:1-60`，`internal/server/auth.go`）。`master.key` 加密连接口令与备份流，**不是**登录口令（`architecture.md:73`）。API 不回传密钥（`Database.Public()`，`app.go:459-470`）。没有多用户/角色/工作区（`architecture.md:83`），这是刻意的单人工具取向。
-- **e2e**：`e2e/` 用 `docker-compose.yml` 只拉起 **MySQL 8.4**（`e2e/docker-compose.yml:1-20`）。覆盖：逻辑备份 + 真恢复往返（`e2e_test.go:330`）、归档 + 冷查（`19`）、归档到 S3 / 七牛（`478`、`564`，S3 用进程内假服务 `s3server_test.go`）、DDL dry-run 与 12 万行真切表（`167`、`229`）、上传/冷查循环探针（`uploadloop_test.go`、`coldloop_test.go`）。
-  **缺口**：PG / MongoDB 的 e2e 为 0；归档中断续做 0；DDL 回滚 0；备份与 DDL 并发 0；文件备份 0。
-- **CI**：gofmt、`go test ./...`、e2e（含 gh-ost 安装）（`.github/workflows/ci.yml`，提交 `8019f4c`、`c22f818`）。
+- **e2e**：基线时 `e2e/` 用 `docker-compose.yml` 只拉起 **MySQL 8.4**（`e2e/docker-compose.yml:1-20`）。覆盖：逻辑备份 + 真恢复往返（`e2e_test.go:330`）、归档 + 冷查（`19`）、归档到 S3 / 七牛（`478`、`564`，S3 用进程内假服务 `s3server_test.go`）、DDL dry-run 与 12 万行真切表（`167`、`229`）、上传/冷查循环探针（`uploadloop_test.go`、`coldloop_test.go`）。
+  **现状（2026-12-15）**：`e2e/docker-compose.yml` 拉起 MySQL 8.4、MariaDB 11.4、PostgreSQL 16；MongoDB 8 用 `e2e/docker-compose.mongo.yml`（独立随机项目名与端口）；MySQL 物理用 `e2e/docker-compose.physical.yml`（MySQL 8.4 + XtraBackup 8.4 + sshd）。覆盖已补上多库作用域与读视图（`multidb_test.go`、`logical_test.go`）、MySQL 物理备份与恢复（`mysql_physical_test.go`）、PG 逻辑流式/并行恢复（`pgrestore_test.go`）、MongoDB（`mongo_test.go`）、文件快照（`filebackup_test.go`）、归档中断续做/回灌/互斥（`archive_stage_test.go`）、DDL 切表闸门/回滚/并发（`ddl_gate_test.go`）。需要本机或 CI 具备 restic、PostgreSQL 客户端工具（`DMSX_PG_BIN`，需带 zstd 支持）与 MongoDB 工具（缺失时 Linux 上会从 `mongo:8` 容器提取）；4 个长耗时/百亿行用例由环境变量开关跳过。
+  **缺口（2026-12-15）**：告警/通知路径没有 e2e（只有单测）；容器镜像的首次启动与 setup token 只在 `.github/workflows/image.yml` 里验证，e2e 与 `ci.yml` 的 `test` job 不覆盖；归档中断续做之后仍无"回灌后再归档"闭环测试；无产品化定时演练。
+- **CI**：gofmt、`go test ./...`、e2e（含 gh-ost / restic / 客户端工具安装）（`.github/workflows/ci.yml`，提交 `8019f4c`、`c22f818`）。现状（2026-12-15）：`web` 先 `npm run build` 再 `npm test`（测试检查已构建产物）；e2e 用 `-timeout 40m` 与 job 级 `timeout-minutes: 45`，因为本地全量实测约 12 分钟；镜像构建、容器首启与 setup token 由 `image.yml` 验证。
 
 ### 2.8 四目标差距表
 
@@ -268,7 +281,7 @@ PG 有一个相关但不同的能力：`IncludeSchemas []string` 是"在一个�
 | DDL 引擎 | **复用 gh-ost（已复用），并保留 pt-osc 作为显式备选** | 影子表/分批拷贝/binlog 追平/原子切换都是它的强项；内嵌官方发布包已解决分发；社区事实标准 | 自研 OSC（等于重写 binlog applier）；只依赖 pt-osc（默认删旧表、需 Perl + DBD::mysql、触发器法对已有触发器的表不可用） |
 | 常见 ALTER 的快速路径 | **先试 `ALGORITHM=INSTANT, LOCK=NONE`（带 `lock_wait_timeout`），失败再回落 gh-ost** | MySQL 8.4 的 `ADD/DROP COLUMN`、改默认值、扩展 ENUM 尾部等是纯元数据操作；能把小时级降到毫秒级，同时消掉切表风险 | 全部走 gh-ost（慢且平白引入切表风险）；直接 `ALTER` 不加算法约束（大表上就是锁表） |
 | 切表控制 | **默认 `--postpone-cut-over-flag-file`；拷贝完成后停在"待切表"，由人放行（socket `unpostpone` 或删除标志文件）；超时未放行则 `panic` 收工、保留 ghost 表** | gh-ost 官方提供该闸门与 `unpostpone` 交互命令；把不可逆动作从"自动"改成"人按" | 用 `--execute` 一把到底（现状）；用 `--critical-load` 间接挡（挡的是负载不是决策） |
-| 回滚材料 | **不传 `--initially-drop-old-table`；发现残留 `_gho/_del` 就拒绝启动并提示；切表后保留 `_tbl_del`，提供"回滚"按钮调 `--revert --old-table`**；pt-osc 加 `--no-drop-old-table` | 旧表是唯一能在秒级回退的东西；gh-ost 自己默认就是"不删旧表、发现残留就 panic"，dmsx 现在把这两条安全默认都覆盖掉了 | 自动 drop 旧表省空间（省的是钱，赔的是退路）；靠备份回滚（大库恢复是小时级，不是回滚） |
+| 回滚材料 | **不传 `--initially-drop-old-table`；发现残留 `_gho/_del` 就拒绝启动并提示；切表后保留 `_tbl_del`，提供"回滚"按钮调 `--revert --old-table`**（落地时改为原子 RENAME 回滚：gh-ost 1.1.11 的 `--revert` 报成功却不改名还删旧表，见 README）；pt-osc 加 `--no-drop-old-table` | 旧表是唯一能在秒级回退的东西；gh-ost 自己默认就是"不删旧表、发现残留就 panic"，dmsx 现在把这两条安全默认都覆盖掉了 | 自动 drop 旧表省空间（省的是钱，赔的是退路）；靠备份回滚（大库恢复是小时级，不是回滚） |
 | 并发 | **按"实例 + 库"加任务锁；`--replica-server-id` 用 run ID 派生唯一值** | 同一库上两个 OSC 会撞 ghost 表名与 server-id；官方文档明确要求唯一 | 靠"人不会同时点两次"（现状） |
 | 备份侧的协同 | **备份运行期间禁止 cutover；DDL 运行期间禁止启动新备份（同一库）；备份记录采集时刻的 schema 摘要与 binlog 位点** | 避免 MDL 互等，也避免一份 dump 混两版结构 | 允许并行 + 事后比对（无法保证，只能事后发现） |
 
@@ -337,7 +350,7 @@ PG 有一个相关但不同的能力：`IncludeSchemas []string` 是"在一个�
 | 保留 | 用 `restic forget --keep-last/--keep-daily/--keep-weekly/--keep-monthly --prune`，策略由 dmsx 的 `retention.Policy` 翻译 | 复用现有三种策略语义；空间回收交给 restic | 自研保留（要理解快照图，容易删错） |
 | 校验 | `restic check` 定期跑；`restic check --read-data-subset=N%` 抽样真读；结果进 `BackupRun` 报告 | kopia 官方文档把"抽样真读"作为验证有效性的标准做法，restic 有等价能力 | 只算 SHA-256（无法发现分块后不可重组） |
 | 恢复 | `restic restore <snapshot> --target <dir>`；支持按路径过滤；恢复到 dmsx 机器本地目录（不覆盖原路径，除非显式确认） | 与数据库恢复的"目标另填、不回写源"一致 | 恢复回原路径（误操作即覆盖生产文件） |
-| 缓存 | 明确允许 restic 缓存，但**限制在 `DMSX_DATA` 下并设上限**；纯备份可 `--no-cache` | 缓存不是"完整副本"，但不能无界增长（这是唯一需要写进文档的例外） | 放任 `~/.cache/restic` 长大（会吃掉系统盘） |
+| 缓存 | 明确允许 restic 缓存，但**限制在 `DMSX_DATA` 下并设上限**；纯备份可 `--no-cache` | 缓存不是"完整副本"，但不能无界增长（已列入 P9 第 4 个例外：`<DMSX_DATA>/cache/restic`，上限 512 MiB） | 放任 `~/.cache/restic` 长大（会吃掉系统盘） |
 | 顺带清债 | **PG 逻辑恢复改为流式**：不带 `-j`/`-L` 时直接 `pg_restore` 读 stdin；需要 `-L` 或 `-j` 时才落盘，且落盘前先检查可用空间并落 `DMSX_DATA` 下的受控临时目录 | 清掉 2.2 指出的唯一一处"整份副本落本机" | 维持现状（与原则 b 直接冲突） |
 
 **验收（可执行）**：
@@ -392,7 +405,7 @@ PG 有一个相关但不同的能力：`IncludeSchemas []string` 是"在一个�
 
 ### M2 · 任务互斥与 DDL 切表闸门（目标 1）
 
-- 内容：按"实例 + 库"的任务锁（备份/归档/DDL 互斥矩阵、可抢占）；`--replica-server-id` 派生；去掉 `--initially-drop-old-table`，改为"发现残留即拒绝"；`--postpone-cut-over-flag-file` + `unpostpone` + 超时 `panic`；pt-osc 加 `--no-drop-old-table`；回滚入口（`--revert --old-table`）；`INSTANT` 快速路径；备份记录 schema 摘要 + binlog 位点。
+- 内容：按"实例 + 库"的任务锁（备份/归档/DDL 互斥矩阵、可抢占）；`--replica-server-id` 派生；去掉 `--initially-drop-old-table`，改为"发现残留即拒绝"；`--postpone-cut-over-flag-file` + `unpostpone` + 超时 `panic`；pt-osc 加 `--no-drop-old-table`；回滚入口（原计划调 `--revert --old-table`，落地时改为原子 RENAME，gh-ost 1.1.11 的 `--revert` 不可用）；`INSTANT` 快速路径；备份记录 schema 摘要 + binlog 位点。
 - 为什么第二：破坏性动作（切表）在 M2 之前是"自动执行"的；任何在 M3/M4 增加的并发都只会放大它。先把闸门关上，再谈别的。
 - 完成判据：A1-1 ≈ A1-7 全部通过；e2e 新增"切表→回滚"、"备份×DDL 并发"用例。
 - 预估：锁与排队 2 天；gh-ost 参数与回滚 2–3 天；INSTANT 快速路径 1–2 天。
@@ -433,31 +446,32 @@ PG 有一个相关但不同的能力：`IncludeSchemas []string` 是"在一个�
 - 完成判据：A3-1 ≈ A3-8 通过；e2e 新增"50 GB 目录首备 + 增量 + 恢复 + 抽样校验"（可用稀疏文件构造，不必真占 50 GB）。
 - 预估：8–12 天。
 
-### M5 · 把验收变成可重复的演练（横切）
+### M6 · MySQL 物理备份：一个连接两种模式（目标 3 的补位，已落地，先于 M5）
+
+- 内容：MySQL 加物理备份。备份在数据库主机上跑 `xtrabackup --backup --stream=xbstream`，stdout 经 SSH 进现有管道（zstd → 可选 AES-GCM → 存储），本机不落中间文件；恢复是 `xbstream -x` + `xtrabackup --prepare` 到另一个数据目录，同时给了端口并打开 `verify` 才在副本上临时起第二个实例、读回每张表的 `COUNT(*)` 与 `CHECKSUM TABLE`、再关掉（只给端口但不打开 `verify`，或没给端口时，只解包并 prepare，恢复报告写明没有起实例）。运行记录加 `method`，codec 用 `mysql-xbstream` 与逻辑的 `mysql-native` / `mysql-sql` 区分；`physicalMode` 强制 `full`。
+- 为什么在这里：它是「逻辑备份之外再要一种模式」的最小完整闭环——备份能出、能存、能恢复到另一个实例并校验——而不把增量链、PITR 这些需要父备份留在数据库主机上的能力一起拖进来。
+- 完成判据：真 MySQL 8.4 + 真 `xtrabackup 8.4` 的 e2e 跑通（`e2e/mysql_physical_test.go`，compose 文件 `e2e/docker-compose.physical.yml`）：清单里的两张表在恢复报告里行数与校验和一致、临时实例已停、数据目录在；同一连接上的逻辑备份仍能跑且能恢复成另一个库名。
+- 明确不做：`--incremental*` 增量链（prepare 需要父备份的文件在数据库主机上，与「不留中间文件」冲突）；binlog 归档与 PITR；MariaDB（走 `mariabackup`，是另一条路径）。
+- 预估：3–4 天。
+- 现状（2026-12-14 落地，2026-12-15 合并后校订）：引擎、app、服务端路由、控制台与 e2e 全部落地。e2e 实测通过：`go test -tags e2e ./e2e -run TestMySQLPhysicalBackupAndRestore` 在真 MySQL 8.4.13 + 真 xtrabackup 8.4.0-8 上跑通，整实例备份 → 恢复到 `/restore/qa` → 副本上起实例 → 报告里 `shop.orders rows=5000 checksum=…` 与 `crm.accounts rows=777 checksum=…` 与源端一致 → 临时实例已停（3307 不再应答）；同一连接的逻辑备份默认 codec 为 `mysql-native`（`mysql-sql` 只在 `dumpTool: client` 的备用模式），恢复到 `shop_copy` 后 5000 行。物理恢复的二次校验需要同时给端口与 `verify: true`（`internal/app/mysql_physical.go`）。
+- 现状（可选模式）：xtrabackup 不自研也不默认要求，探查结果经 `GET /api/databases/:id/physical-tools` 提前暴露，控制台把这种模式标成不可用并写出原因；保存物理计划时同样拒绝。主机不可达不算"没装"，不阻断保存。
+- 落地时踩到的两个坑（写给后来的人）：MySQL 物理的辅助 SQL 必须在数据库主机上跑（本机跑会连到本机 3306 的另一个 MySQL，报 1045）；xtrabackup 8.4 已删除 `--no-timestamp`，流式备份本来也不生成时间戳目录。
+
+### M5 · 把验收变成可重复的演练（横切，尚未落地）
 
 - 内容：`dmsx drill`（或 API）——对最近一次成功备份做"恢复到一个临时库 → 比对行数与校验和 → 报告"；文件备份做"恢复抽样 → 比对"；归档做"manifest 对账"；结果进通知与审计；CI 里跑缩减版。
 - 为什么单独列：前四个里程碑的判据大多靠人跑一次；只有做成产品功能，才可能每周都跑（这正是 Databasus 的 restore verification 做的事，也是 dmsx 目前最缺的一块）。
 - 完成判据：一次演练能给出"可恢复 / 不可恢复 + 原因"的结论；失败必须让通知通道响。
 - 预估：3–4 天。
+- 现状（2026-12-15）：未开始，M6 已先于它落地。
 
-### M6 · MySQL 物理备份：一个连接两种模式（目标 3 的补位，先于 M5 落地）
-
-- 内容：MySQL 加物理备份。备份在数据库主机上跑 `xtrabackup --backup --stream=xbstream`，stdout 经 SSH 进现有管道（zstd → 可选 AES-GCM → 存储），本机不落中间文件；恢复是 `xbstream -x` + `xtrabackup --prepare` 到另一个数据目录，给了端口就在副本上临时起第二个实例、读回每张表的 `COUNT(*)` 与 `CHECKSUM TABLE`、再关掉。运行记录加 `method`，codec 用 `mysql-xbstream` 与逻辑的 `mysql-sql` 区分；`physicalMode` 强制 `full`。
-- 为什么在这里：它是「逻辑备份之外再要一种模式」的最小完整闭环——备份能出、能存、能恢复到另一个实例并校验——而不把增量链、PITR 这些需要父备份留在数据库主机上的能力一起拖进来。
-- 完成判据：真 MySQL 8.4 + 真 `xtrabackup 8.4` 的 e2e 跑通（`e2e/mysql_physical_test.go`，compose 文件 `e2e/docker-compose.physical.yml`）：清单里的两张表在恢复报告里行数与校验和一致、临时实例已停、数据目录在；同一连接上的逻辑备份仍能跑且能恢复成另一个库名。
-- 明确不做：`--incremental*` 增量链（prepare 需要父备份的文件在数据库主机上，与「不留中间文件」冲突）；binlog 归档与 PITR；MariaDB（走 `mariabackup`，是另一条路径）。
-- 预估：3–4 天。
-- 现状（2026-12-14）：引擎、app、服务端路由、控制台与 e2e 全部落地。e2e 实测通过：`go test -tags e2e ./e2e -run TestMySQLPhysicalBackupAndRestore` 在真 MySQL 8.4.13 + 真 xtrabackup 8.4.0-8 上跑通，整实例备份 → 恢复到 `/restore/qa` → 副本上起实例 → 报告里 `shop.orders rows=5000 checksum=…` 与 `crm.accounts rows=777 checksum=…` 与源端一致 → 临时实例已停（3307 不再应答）；同一连接的逻辑备份 codec 为 `mysql-sql`，恢复到 `shop_copy` 后 5000 行。
-- 现状（可选模式）：xtrabackup 不自研也不默认要求，探查结果经 `GET /api/databases/:id/physical-tools` 提前暴露，控制台把这种模式标成不可用并写出原因；保存物理计划时同样拒绝。主机不可达不算"没装"，不阻断保存。
-- 落地时踩到的两个坑（写给后来的人）：MySQL 物理的辅助 SQL 必须在数据库主机上跑（本机跑会连到本机 3306 的另一个 MySQL，报 1045）；xtrabackup 8.4 已删除 `--no-timestamp`，流式备份本来也不生成时间戳目录。
-
-顺序依赖图：
+顺序依赖图（落地顺序：M1 → M2 → M3 → M4 → M6，M5 未开始）：
 
 ```
 M1 (作用域) ─┬─> M2 (锁/闸门) ──> M3 (归档二期)
-             └────────────────────> M4 (文件备份)
-                                        │
-M5 (演练) <─────────────────────────────┘  (依赖 M1 的多库与 M4 的恢复)
+             ├────────────────────> M4 (文件备份)
+             └────────────────────> M6 (MySQL 物理，已落地，先于 M5)
+M1 + M4 ──────────────────────────> M5 (演练，未开始；依赖 M1 的多库与 M4 的恢复)
 ```
 
 ---
@@ -469,7 +483,7 @@ M5 (演练) <──────────────────────�
 | 动作 | 后果 | 护栏 | 回滚 |
 | --- | --- | --- | --- |
 | 归档 purge（删主库行） | 行消失 | 默认只 stage；purge 需显式确认 + manifest 存在 + MD5 已校验；与 DDL 互斥；`max-lag`/`sentinel` 随时可停 | 按 manifest 回灌（保留原主键值，`INSERT IGNORE` 幂等） |
-| 在线 DDL 切表 | 活表被替换 | 默认停在待切表；超时自动放弃；切前做"新表行数 == 旧表行数 && 校验和一致"；保留 `_tbl_del` | `--revert --old-table`（秒级）；pt-osc 路径加 `--no-drop-old-table` |
+| 在线 DDL 切表 | 活表被替换 | 默认停在待切表；超时自动放弃；切前做"新表行数 == 旧表行数 && 主键列校验和一致"；保留 `_tbl_del` | 原子 RENAME 回滚（核对行数与校验和、删掉新表、切表后被写过则拒绝）；不使用 gh-ost 的 `--revert --old-table` |
 | 多库备份 | — | 只读，无破坏性 | 删记录即删对象（已有） |
 | 恢复 | 目标库被覆盖 | 目标必须是"另填的、不保存的"连接信息（已有）；M5 演练只恢复到临时库 | 恢复前对目标库做一次快照（M5 里做） |
 | 文件备份恢复 | 目标目录被写 | 默认恢复到新目录，不覆盖源路径 | 目标目录是新建的，删掉即可 |
@@ -498,9 +512,9 @@ M5 (演练) <──────────────────────�
 
 每条：**定什么 · 为什么 · 什么情况下应当推翻**。
 
-**P1 · dmsx 是编排层，不是备份引擎。**
-定：dump / OSC / 分块去重 / 快照一律用成熟工具（mysqldump、pg_dump、pg_basebackup、mongodump、gh-ost、pt-osc、restic），dmsx 只做连接、调度、护栏、可观测、可回滚、可验收。
-为什么：这些工具的边界条件（字符集、GTID、binlog 格式、行格式、copy 算法）是十年积累，自研没有胜算；而"把四件事编在一个页面里"才是 dmsx 的稀缺性。
+**P1 · dmsx 是编排层，不是备份引擎（MySQL / MariaDB 逻辑备份是后来的明确例外）。**
+定：基线时 dump / OSC / 分块去重 / 快照一律用成熟工具（mysqldump、pg_dump、pg_basebackup、mongodump、gh-ost、pt-osc、restic），dmsx 只做连接、调度、护栏、可观测、可回滚、可验收。**2026-12-14 起** MySQL / MariaDB 逻辑备份与恢复改由 dmsx 自己实现（`mysql-native` / `mariadb-native` 默认，走 MySQL 协议；`mysqldump` / `mariadb-dump` 保留为 `dumpTool: client` 的备用模式），MySQL 物理用 `xtrabackup`，其余引擎的 dump/OSC/去重/快照仍用成熟工具（见第 10 节）。dmsx 仍负责连接、调度、护栏、可观测、可回滚、可验收。
+为什么：这些工具的边界条件（字符集、GTID、binlog 格式、行格式、copy 算法）是十年积累，自研没有胜算；而"把四件事编在一个页面里"才是 dmsx 的稀缺性。MySQL / MariaDB 逻辑备份改自研的理由是同一读视图 + 单流 + 恢复逐表验行摘要这三点需要自己掌控，详见 [mysql-logical.md](mysql-logical.md)。
 推翻条件：某个工具在目标环境不可获得（如无 Perl 装 pt-osc），或它的许可/体积不适合分发。
 
 **P2 · 连接 = 实例；库是连接的作用域，不是连接的身份。**
@@ -514,7 +528,7 @@ M5 (演练) <──────────────────────�
 推翻条件：用户明确只要"整实例一份大 dump"的归档用途（那就不需要逐库恢复）。
 
 **P4 · 在线 DDL 默认不切表；切表必须人放行；旧表必须留着。**
-定：`--postpone-cut-over-flag-file` + `unpostpone`；超时 `panic`；去掉 `--initially-drop-old-table`；pt-osc 加 `--no-drop-old-table`；提供 `--revert` 回滚入口。
+定：`--postpone-cut-over-flag-file` + `unpostpone`；超时 `panic`；去掉 `--initially-drop-old-table`；pt-osc 加 `--no-drop-old-table`；提供回滚入口（落地时用原子 RENAME，不调 gh-ost 的 `--revert`，原因见 README 与 `docs/architecture.md`）。
 为什么：切表是唯一"一秒内改变生产行为"的动作；gh-ost 官方默认就是"不删旧表、发现残留就停"，dmsx 现在把两条安全默认都覆盖了（`ddl.go:176-177`）。
 推翻条件：明确的一次性维护窗口，且操作者书面接受"无回滚材料"。
 
@@ -538,9 +552,9 @@ M5 (演练) <──────────────────────�
 为什么：restic 天然"读文件即分块直传"，满足原则 b；`--stdin-from-command` 还能把任意命令输出变成快照并传递退出码。
 推翻条件：需要 Windows 客户端或需要"单文件流式"（那时用 rclone `rcat`）；或 restic 的仓库格式不能满足合规（改用 kopia）。
 
-**P9 · 本机不落完整副本是硬约束，例外只有三处且必须可计量。**
-定：允许的落盘只有 (1) WAL 短队列；(2) 0600 客户端凭据文件（KB 级，用后即删，且迁进 `DMSX_DATA`）；(3) 需要 seekable 归档的恢复（PG 带 `-L`/`-j`），必须落在 `DMSX_DATA/.staging`、有空间预检、结束即删。其余一律禁止。
-为什么：用户的原话是"不要让中间文件把我的磁盘打爆"；这条不能被"临时用一下"侵蚀。
+**P9 · 本机不落完整副本是硬约束，例外只有四处且必须可计量。**
+定：允许的落盘只有 (1) WAL 短队列；(2) 0600 客户端凭据文件（KB 级，用后即删，落在 `<DMSX_DATA>/.staging`）；(3) 需要 seekable 归档的恢复（PG 带 `-j`），必须落在 `<DMSX_DATA>/.staging`、有空间预检、结束即删；(4) restic 校验/恢复/差异用的缓存 `<DMSX_DATA>/cache/restic`，由 `TrimCache` 限 512 MiB，备份本身带 `--no-cache`。其余一律禁止。
+为什么：用户的原话是"不要让中间文件把我的磁盘打爆"；这条不能被"临时用一下"侵蚀。restic 缓存是唯一不随调用删除的例外，因为它跨调用复用且已设上限。
 推翻条件：无。若某工具必须落盘，则该工具不进入 dmsx 的备份路径。
 
 **P10 · 验收只写可观测结果，不写"支持/优化"。**
@@ -616,3 +630,9 @@ M5 (演练) <──────────────────────�
 - 未变：PostgreSQL 逻辑/物理、MongoDB、在线 DDL、归档、文件备份仍走外部工具；规划第 7 节 P1 对这几项不变。
 - 复核修正：视图改为在 `CREATE VIEW` 前写 `DROP VIEW IF EXISTS`，脚本可重复执行；恢复遇 1050 时按**失败语句自己的对象名**清理（不再用上一次 `DROP` 的记忆，否则会误删刚恢复的表）；`DROP VIEW` 撞上同名表的 1347 交给后续 1050 处理。e2e 增加「同一目标库连做两次恢复」。
 - e2e 端口与 compose 项目名可注入（`DMSX_E2E_PROJECT`、`DMSX_E2E_MYSQL_PORT`、`DMSX_E2E_MARIADB_PORT`，不设即默认），几个工作树并行跑互不抢容器与端口。
+
+**2026-12-15 · 六个功能分支合并进集成分支后的校订**
+
+- 已合入并落地：M1 多库作用域、M2 任务互斥与 DDL 切表闸门/回滚、M3 归档三段式与续做、M4 文件流式备份与 PG 恢复流式、M6 MySQL 物理备份、部署/元数据加固、告警与访问限制、第三方组件声明。M5（可重复演练）未开始。
+- 本文按现状改掉的过时事实：MySQL / MariaDB 逻辑备份默认 `mysql-native` / `mariadb-native`（`mysqldump` 为 `dumpTool: client` 备用，P1 不再写"一律 shell out"）；MySQL 工具表补 native 与 `xtrabackup`；PG 逻辑恢复默认流式、仅 `-j` 暂存；`/tmp` 与用户缓存目录的凭据/工作目录全部迁到 `internal/scratch`（`<DMSX_DATA>/.staging`，冷查 DuckDB spill 也在内），P9 例外补 restic 缓存（`<DMSX_DATA>/cache/restic`，512 MiB）；M6 排在 M5 之前并更新依赖图；2.4/2.7 与第 6 节补现状（DDL 回滚改为原子 RENAME，e2e 已覆盖 MariaDB / MongoDB / MySQL 物理 / PG 恢复 / 文件快照）。
+- 代码收口：`BackupConfig.parallel` 改名 `dumpWorkers`（`BackupConfig.DumpWorkers`）、`BackupRun.parallel` 改名 `sharedRun`（`BackupRun.SharedRun`），与 `RestoreTarget.Parallel`（pg_restore `-j`）区分并在前后端一致；`RunManifest.Method` 补赋值（`logical` / `physical`）；e2e 物理用例下次启动前自动 `docker compose down -v` 清掉上次失败留下的栈；容器镜像的 restic 来自 apt 包而非内嵌副本，文档已写明。

@@ -12,7 +12,7 @@
 3. 每条都写"在 dmsx 里的落点"——哪个包、哪条拍板用到它。用不上的事实不要收。
 4. 事实会变。复核方式写在文末，升级工具版本后先复核再引用。
 
-取用日期：2026-12-14。代码基线：`cfec044`。
+取用日期：2026-12-14。代码基线：`cfec044`。校订：2026-12-15（合并收口后修正重复编号、M6 命名与交叉引用）。
 
 ---
 
@@ -140,9 +140,9 @@
 7. `--tz-utc` 默认开：dump 顶部 `SET TIME_ZONE='+00:00'`，让 TIMESTAMP 跨时区可搬。
    → dmsx 的脚本头同样 `SET SESSION time_zone='+00:00'`，恢复会话也用同一值时区。
 8. `--stream` 的取值（`NO_STREAM` / `NO_DELETE` / `NO_STREAM_AND_NO_DELETE` / `UNPACK` / `TRADITIONAL`）说明它的"流"仍是**先落文件再输出**；dmsx 的流是边读边写，不落本地文件。
-3. 对超大字串主键有专门的 planner（`--string-pk-planner=metadata` + `--max-char-size` + `--string-pk-planner-max-prefixes`），用 EXPLAIN 探测把表切成前缀块。
-4. 有 `[db.table]` 级配置：`where`、`limit`、`columns_on_select` 等。
-5. 备份期间慢查询会导致 dump 中止或被杀（官方作为"预防措施"写明）。
+9. 对超大字串主键有专门的 planner（`--string-pk-planner=metadata` + `--max-char-size` + `--string-pk-planner-max-prefixes`），用 EXPLAIN 探测把表切成前缀块。
+10. 有 `[db.table]` 级配置：`where`、`limit`、`columns_on_select` 等。
+11. 备份期间慢查询会导致 dump 中止或被杀（官方作为"预防措施"写明）。
 
 判断依据：单流 + 无本地落盘是 dmsx 的硬约束，mydumper 的"多文件"模型与之冲突；但在**表特别大、需要并行**时可以按"每表一个对象"接进来——这需要 manifest 支持多对象，正好与多库方案同构。
 
@@ -152,7 +152,7 @@
 | --- | --- |
 | 定位 | MySQL 物理热备；xbcloud 把 xbstream 流直接写进对象存储 |
 | 来源 | <https://docs.percona.com/percona-xtrabackup/8.4/xbcloud-binary-overview.html> |
-| 在 dmsx 的落点 | MySQL 物理备份（M5）：`engine/mysql_physical.go`、`tunnel/exec.go` |
+| 在 dmsx 的落点 | MySQL 物理备份（M6）：`internal/engine/mysql_physical.go`、`internal/tunnel/exec.go` |
 
 已提取事实：
 
@@ -164,9 +164,9 @@
 6. 支持部分恢复：`xbcloud get <name> ibdata1 sakila/payment.ibd` 只取需要的分块。
 7. 8.4.0-8 把 `--incremental-basedir` / `--incremental-dir` 改名（旧名仍接受但有弃用警告）。
 
-判断依据：这是"物理备份也流式"的成熟答案。本轮（M5）接入了流式备份与"恢复到另一个数据目录"两条路，理由与取舍见 3.2.1。
+判断依据：这是"物理备份也流式"的成熟答案。M6 接入了流式备份与"恢复到另一个数据目录"两条路，理由与取舍见 3.2.1。
 
-### 3.2.1 流式物理备份落地时核对过的原文
+### 3.2.1 XtraBackup 流式物理备份落地时核对过的原文
 
 | 项 | 内容 |
 | --- | --- |
@@ -189,9 +189,9 @@
 
 判断依据：备份用 `--stream=xbstream` 直连管道，恢复用"解包到新数据目录 + prepare + 临时起实例校验"，是既不落中间文件、又能真正读出数据的唯一组合；代价是恢复目标必须是主机上的数据目录，不能像逻辑备份那样恢复成另一个库名。
 
-许可证结论：以上都**没有逐行抄**。Percona XtraBackup 与 MySQL Shell 是 GPLv2，dmsx 只以子进程方式调用二进制（与已有的 `mysqldump`、`pg_dump` 同类）。wal-g 的 LICENSE 不是标准 SPDX 头，只作为设计参考；Databasus 是 Apache-2.0，dmsx 沿用它的管道设计并已在 `NOTICE.md` 注明。落到 dmsx 的代码全部是这个仓库自己写的，脚本形态与参数选择依据上面这些原文。
+许可证结论：以上都**没有逐行抄**。Percona XtraBackup 与 MySQL Shell 是 GPLv2，dmsx 只以子进程方式调用二进制（与已有的 `mysqldump`、`pg_dump` 同类）。wal-g 的 LICENSE 不是标准 SPDX 头，只作为设计参考；Databasus 是 Apache-2.0，dmsx 沿用它的管道设计：`NOTICE.md` 是免责声明与项目状态说明，其中记了这套设计的来源；第三方组件的版本、许可证与使用形式清单在 `THIRD_PARTY_NOTICES.md`，两者不是同一份文件。落到 dmsx 的代码全部是这个仓库自己写的，脚本形态与参数选择依据上面这些原文。
 
-### 3.2.1 pg_restore（PostgreSQL 逻辑恢复，流式依据）
+### 3.3 pg_restore（PostgreSQL 逻辑恢复，流式依据）
 
 | 项 | 内容 |
 | --- | --- |
@@ -214,7 +214,7 @@
 3. 由此 dmsx 的取法是：**打开存储对象两次**（第一遍 `-l` 取 TOC → 过滤掉 extension / user mapping → 第二遍 `-L` 从 stdin 加载）。代价是远端存储多读一遍，换来 `DMSX_DATA` 下零字节归档落盘。
 4. `-j>1` 是唯一例外：此时把归档暂存到 `DMSX_DATA/.staging/pgrestore-*`，先做 `freeSpace` 检查再拷，加载结束即删（e2e A3-7 有前后目录存在性对比）。
 
-### 3.3 MySQL 8.4 在线 DDL（官方手册 17.12.1）
+### 3.4 MySQL 8.4 在线 DDL（官方手册 17.12.1）
 
 | 项 | 内容 |
 | --- | --- |
@@ -395,7 +395,7 @@
 2. **pt-osc / pt-archiver**：`pt-online-schema-change --help | grep -E 'drop-old-table|preserve-triggers|history'`、`pt-archiver --help | grep -E 'sentinel|run-time|max-lag|sleep-coef'`。注意默认值只能从文档读（`--help` 不一定印默认值）。
 3. **MySQL 版本相关**：在目标实例上查 `SELECT VERSION()`；INSTANT 的默认算法与 row version 上限随版本变化（8.4 → 64；9.1 → 255）。查 `SELECT NAME, TOTAL_ROW_VERSIONS FROM INFORMATION_SCHEMA.INNODB_TABLES` 确认余量。
 4. **restic**：`restic version`；`restic backup --help | grep -E 'stdin-from-command|stdin-filename'`；退出码见文档 "Exit status codes"。4.1.1 表里那几条要重跑才能确认：`restic cat config` 对空路径的退出码（10）、`backup --json` 的行形态、`forget --json` 的数组形态。
-5. **pg_restore**：`pg_restore --version`（并行恢复要求服务端版本 ≥ 客户端 dump 版本）；`pg_restore --help | grep -E 'use-list|jobs|exit-on-error'`；能否"归档走 stdin"只在 3.2.1 那三条实测里成立，升级后要重跑 e2e `TestPostgresLogicalRestoreStreams`。
+5. **pg_restore**：`pg_restore --version`（并行恢复要求服务端版本 ≥ 客户端 dump 版本）；`pg_restore --help | grep -E 'use-list|jobs|exit-on-error'`；能否"归档走 stdin"只在 3.3 那三条实测里成立，升级后要重跑 e2e `TestPostgresLogicalRestoreStreams`。
 6. **mydumper**：`LICENSE` 头部是否仍是 GPL-3.0（许可证变了要重看第 3.1 节）；`grep -n 'consistent snapshot' README.md` 确认一致性算法未变；`grep -E '^--skip-definer|^-t, --threads|^-s, --statement-size' docs/html/mydumper_usage.html` 确认这几个 flag 仍在。
 7. **平台类**：直接看上游 README 的功能表/Key Features 是否变化。这类项目的功能面半年就会变，引用时**带上取用日期**。
 8. 每次复核完，回来更新本文的"取用日期"和各条事实；不要只在会话里说一句"仍然有效"。

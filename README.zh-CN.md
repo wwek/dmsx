@@ -32,7 +32,7 @@ MySQL / MariaDB 的导出**由 dmsx 自己写**，走 MySQL 协议：跑 dmsx �
 
 MySQL 还有第二种方式。**物理备份**在数据库所在主机上跑 Percona XtraBackup，把它 `--stream=xbstream` 的输出直接存下来：大实例按页拷贝，不用当 SQL 再读一遍。这个对象是 `mysql-xbstream`，走同一条管道压缩、可选加密。运行记录写 `method: physical`，codec 说明流里装的是什么，所以同一连接上的逻辑备份和物理备份分得开。工具必须跑在数据文件所在的主机上，所以它走连接的 SSH 设置；那台主机要装和服务器同系列的 XtraBackup，dmsx 开跑前会比对版本，不一致直接拒绝。这个方式是**可选的**，所以 dmsx 先看那台主机能不能跑：控制台打开页面时读 `GET /api/databases/:id/physical-tools`，把这种备份标成不可用并写出原因（没装 XtraBackup，或装的不是同一系列），而不是让你提交一个注定失败的任务；保存物理计划时同样会拒绝并给出原因。流式备份本身没有 prepare，所以恢复时 dmsx 会执行 `xbstream -x` 和 `xtrabackup --prepare`。这个 SSH 账号要能读数据目录、也能写恢复出来的副本，所以得是 root 或 `mysql` 用户；dmsx 不替你 sudo。
 
-物理备份是整个实例，所以恢复时填的是**数据目录**，不是库名。dmsx 在那台主机上解包并 prepare 这个目录；再给一个端口，就会在副本上临时起第二个实例（只绑回环），把每张表的 `COUNT(*)` 和 `CHECKSUM TABLE` 读回来写进恢复报告，然后把这个实例关掉。副本留在磁盘上。XtraBackup 的增量备份没有实现：prepare 增量链需要父备份的文件留在数据库主机上。
+物理备份是整个实例，所以恢复时填的是**数据目录**，不是库名。dmsx 在那台主机上解包并 prepare 这个目录；同时给了端口并打开 `verify`，才会在副本上临时起第二个实例（只绑回环），把每张表的 `COUNT(*)` 和 `CHECKSUM TABLE` 读回来写进恢复报告，然后把这个实例关掉。两者缺一个都只解包并 prepare，恢复报告会写明没有起实例。副本留在磁盘上。XtraBackup 的增量备份没有实现：prepare 增量链需要父备份的文件留在数据库主机上。
 
 备份过程中，运行 dmsx 的机器上不会再存一份完整文件。
 
@@ -100,7 +100,7 @@ curl -fsS -X POST http://127.0.0.1:8080/api/setup \
   -d '{"password":"choose-a-password"}'
 ```
 
-镜像里带好常用数据库客户端。页面只映射到本机 8080。配置和任务记录保存在卷 `dmsx-data` 里。容器端口映射后，请求在容器里来自 Docker 网桥而不是 loopback，所以首次设置口令要带上 `DMSX_SETUP_TOKEN` 环境变量并通过 `X-DMSX-Setup-Token` 发送；口令设置好以后这个令牌就失效。
+镜像里带好常用数据库客户端和 `restic`，都用 `apt` 安装；容器里的 restic 是 Debian 包，不是内嵌副本。页面只映射到本机 8080。配置和任务记录保存在卷 `dmsx-data` 里。容器端口映射后，请求在容器里来自 Docker 网桥而不是 loopback，所以首次设置口令要带上 `DMSX_SETUP_TOKEN` 环境变量并通过 `X-DMSX-Setup-Token` 发送；口令设置好以后这个令牌就失效。
 
 ## 技术清单
 
@@ -115,7 +115,7 @@ curl -fsS -X POST http://127.0.0.1:8080/api/setup \
 | 元数据仓库（repo） | 数据目录里的 SQLite（连接、计划、运行记录）。备份内容不进元数据仓库（repo） |
 | 登录 | 单人口令。哈希存在数据目录的库里，会话放在浏览器 cookie。口令不写进配置文件，也不用环境变量 |
 
-二进制运行时，本机需要有 `pg_dump`、`pg_basebackup`、`mongodump`、`mongorestore`、`mongosh`。MySQL 与 MariaDB 的逻辑备份与恢复不需要任何客户端工具：dmsx 自己走协议，`mysqldump` / `mariadb-dump` 只在计划切到备用模式时才会用到。`scripts/package.sh` 打包时会下载 [gh-ost](https://github.com/github/gh-ost) 与 [restic](https://github.com/restic/restic) 的官方发布包，各自按发布页的 `SHA256SUMS` 校验后一起编进 `dist/dmsx`，并在 `dist/gh-ost`、`dist/restic` 再各放一份。所以发行版不需要另装 gh-ost 和 restic；从源码构建才需要本机有这两个，或用 `DMSX_GH_OST`、`DMSX_RESTIC` 指过去。`pt-online-schema-change` 仍要单独安装。其余工具可以用 `DMSX_MYSQLDUMP` 这类变量指定路径。
+二进制运行时，本机需要有 `pg_dump`、`pg_basebackup`、`mongodump`、`mongorestore`、`mongosh`。MySQL 与 MariaDB 的逻辑备份与恢复不需要任何客户端工具：dmsx 自己走协议，`mysqldump` / `mariadb-dump` 只在计划切到备用模式时才会用到。`scripts/package.sh` 打包时会下载 [gh-ost](https://github.com/github/gh-ost) 与 [restic](https://github.com/restic/restic) 的官方发布包，各自按发布页的 `SHA256SUMS` 校验后一起编进 `dist/dmsx`，并在 `dist/gh-ost`、`dist/restic` 再各放一份。所以发行版不需要另装 gh-ost 和 restic；从源码构建才需要本机有这两个，或用 `DMSX_GH_OST`、`DMSX_RESTIC` 指过去。容器镜像例外：它不打 `resticembed`，用 `apt` 装 Debian 的 `restic` 包，同时用 `apt` 装好数据库客户端工具。`pt-online-schema-change` 仍要单独安装。其余工具可以用 `DMSX_MYSQLDUMP` 这类变量指定路径。
 
 ## 核心技术清单
 
@@ -178,11 +178,11 @@ TMPDIR=$PWD/.local/tmp go test ./...
 TMPDIR=$PWD/.local/tmp go test -tags e2e ./e2e
 ```
 
-控制台在 `web/`，技术栈是 Vite + React 19 + TypeScript，支持中英文。`npm run build` 输出到 `internal/server/ui`，`go build` 时嵌入。产物不进仓库：没构建过控制台的检出照样能编译，`/` 会给出怎么构建的说明（`internal/server/ui/.gitkeep` 让嵌入指令始终有效）。打包发布前要先构建控制台，否则二进制里没有界面。HTTP API 使用 Gin。
+控制台在 `web/`，技术栈是 Vite + React 19 + TypeScript，支持中英文。`npm run build` 输出到 `internal/server/ui`，`go build` 时嵌入。产物不进仓库：没构建过控制台的检出照样能编译，`/` 会给出怎么构建的说明（`internal/server/ui/.gitkeep` 让嵌入指令始终有效）。打包发布前要先构建控制台，否则二进制里没有界面。控制台测试 `npm test` 检查的是 `internal/server/ui` 里已构建的产物，所以要先 `npm run build` 再 `npm test`（CI 是这个顺序）。HTTP API 使用 Gin。
 
 推送和 pull request 会跑这两条。
 
-需要 Go 1.26。e2e 用 `e2e/docker-compose.yml` 拉起 MySQL 8.4 和 PostgreSQL 16，再做逻辑备份、三段式归档（暂存 → 清单 → 清除）、进程被杀后续做、回灌与历史查询，以及文件快照和 PostgreSQL 恢复。文件备份与 PostgreSQL 用例还需要 `restic` 和 PostgreSQL 客户端工具（`DMSX_PG_BIN` 指向放这些工具的目录），缺了会跳过。`e2e/mysql_physical_test.go` 另外用 `e2e/docker-compose.physical.yml` 拉起一台带 XtraBackup 8.4 与 sshd 的 MySQL 8.4：整实例物理备份 → 把流恢复到另一个数据目录 → 在副本上起实例 → 逐表比对行数与校验和，再用同一连接做逻辑备份并恢复到另一个库名。测试创建的所有文件都在 `e2e/.local` 下，该目录不进版本库，不落到系统盘。
+需要 Go 1.26。e2e 用 `e2e/docker-compose.yml` 拉起 MySQL 8.4、MariaDB 11.4 和 PostgreSQL 16，用 `e2e/docker-compose.mongo.yml` 拉起 MongoDB 8，用 `e2e/docker-compose.physical.yml` 拉起一台带 XtraBackup 8.4 与 sshd 的 MySQL 8.4；覆盖 MySQL/MariaDB 与 PostgreSQL 的逻辑备份与恢复（流式与并行）、多库作用域与同一读视图、三段式归档（暂存 → 清单 → 清除）与进程被杀后续做、归档回灌、历史查询、大表 DDL 的切表闸门/回滚/并发、文件快照、MongoDB 备份/恢复，以及 `e2e/mysql_physical_test.go` 的整实例物理备份 → 恢复到另一个数据目录 → 在副本上起实例 → 逐表比对行数与校验和 → 同一连接逻辑备份并恢复到另一个库名。需要 `restic`（缺了文件快照用例跳过）和 PostgreSQL 客户端工具（`DMSX_PG_BIN` 指向放这些工具的目录；PostgreSQL 16 服务会用到 zstd 压缩，`pg_dump` 需带 zstd 支持；缺了 PostgreSQL 用例跳过）；MongoDB 工具从 `PATH`、`.local/bin` 找，Linux 上缺失时会从 `mongo:8` 容器提取。4 个长耗时/百亿行用例由环境变量开关决定是否跑。测试创建的所有文件都在 `e2e/.local` 下，该目录不进版本库，不落到系统盘。两处缺口：告警/通知分支只有单测；容器镜像的首次启动与一次性 setup token 在 `.github/workflows/image.yml` 里验证，不在 e2e 或 `test` job 里。
 
 ## 致谢
 

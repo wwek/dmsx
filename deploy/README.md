@@ -27,6 +27,8 @@ can initialize the operator.
 
 The image builds the console from `web/`, embeds the official `gh-ost` release, and installs
 `mysqldump`, `pg_dump` / `pg_basebackup`, `mongodump` / `mongorestore` / `mongosh` and `restic`.
+Those clients and `restic` come from Debian packages installed with `apt`; the image is built
+without `resticembed`, so it uses the packaged restic rather than an embedded copy.
 The service runs as the unprivileged `dmsx` user with `DMSX_DATA=/var/lib/dmsx`; the named volume
 keeps the metadata database and `master.key`. The image exposes a `HEALTHCHECK` that runs
 `dmsx healthcheck`.

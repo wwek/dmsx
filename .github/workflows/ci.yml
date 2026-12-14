@@ -33,8 +33,10 @@ jobs:
         run: |
           cd web
           npm ci --cache ../.local/npm-cache
-          npm test
+          # The tests check the built bundle in internal/server/ui, so the build
+          # comes first; the Go test step above already passed without one.
           npm run build
+          npm test
       - name: the console build lands where the binary embeds it
         run: |
           test -s internal/server/ui/index.html
@@ -45,6 +47,11 @@ jobs:
 
   e2e:
     runs-on: ubuntu-latest
+    # The full e2e package took about 12 minutes locally (MySQL, MariaDB,
+    # PostgreSQL, MongoDB, file snapshots, MySQL physical builds its own image).
+    # Keep the job and the go test timeout above that with room for a cold CI
+    # runner.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
@@ -75,4 +82,4 @@ jobs:
           tar -xzf gh-ost-linux-amd64.tar.gz gh-ost
           sudo install -m 0755 gh-ost /usr/local/bin/gh-ost
           gh-ost --version
-      - run: go test -tags e2e -count=1 -timeout 15m ./e2e
+      - run: go test -tags e2e -count=1 -timeout 40m ./e2e

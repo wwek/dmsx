@@ -67,6 +67,8 @@ const zh: Messages = {
     title: '把库从磁盘上挪走。',
     subtitle: 'Gin API + 构建式控制台。导出工具的标准输出直接进压缩和对象存储。',
     alert: '{n} 个数据库探测不通：{names}',
+    stalePlan: '备份计划已过期：{name}（{database}）· 最近成功：{lastSuccess}',
+    staleNever: '从未成功',
     setupTitle: '先接上数据库',
     setupBody: '备份、归档和大表 DDL 都在数据库里面。存储是共用的目的地。',
     setupDatabase: '添加数据库',
@@ -381,6 +383,7 @@ const zh: Messages = {
     events: {
       BACKUP_SUCCESS: '备份成功',
       BACKUP_FAILED: '备份失败',
+      BACKUP_STALE: '备份已过期',
       HEALTH_UNAVAILABLE: '数据库不可用',
       HEALTH_AVAILABLE: '数据库恢复',
       RESTORE_SUCCESS: '恢复成功',

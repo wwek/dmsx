@@ -233,6 +233,13 @@ func startPhysicalStack(t *testing.T) (string, physicalScratch) {
 	if err := os.Setenv("DMSX_E2E_SSH_PUBKEY", strings.TrimSpace(string(public))); err != nil {
 		t.Fatal(err)
 	}
+	// A failed run keeps its container for diagnosis (see the cleanup below),
+	// so clear any stack an earlier failed run left under this project name
+	// before starting. Otherwise the instance still holds its tables and the
+	// next run fails on CREATE TABLE.
+	if err := physicalCompose("down", "-v"); err != nil {
+		t.Logf("cleaning a leftover physical stack before start: %v", err)
+	}
 	if err := physicalCompose("up", "-d", "--build", "--wait"); err != nil {
 		t.Fatal(err)
 	}

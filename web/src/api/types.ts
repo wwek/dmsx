@@ -105,8 +105,8 @@ export type BackupConfig = {
   excludeTableData?: string[]
   /** "native" (or empty) is the dmsx writer, "client" runs mysqldump. */
   dumpTool?: string
-  /** Tables one MySQL dump reads at once. 0 is the default. */
-  parallel?: number
+  /** How many tables one native MySQL/MariaDB dump reads at once. 0 is the default. */
+  dumpWorkers?: number
   maxBackupSizeMb?: number
   maxTotalSizeMb?: number
   maxFailedTries?: number
@@ -177,7 +177,7 @@ export type BackupRun = {
   /** When the operator asked for the run; startedAt is when it got the database. */
   queuedAt?: string
   /** True when another backup shared this run's databases. */
-  parallel?: boolean
+  sharedRun?: boolean
 }
 
 export type RestoreRun = {

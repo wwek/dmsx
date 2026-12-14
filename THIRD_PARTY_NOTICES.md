@@ -9,14 +9,14 @@
 - 独立发行二进制 `dist/dmsx`（Go 单进程，内嵌 React 控制台构建产物 `internal/server/ui/`）
 - 随包分发的 `dist/gh-ost` 与 `dist/restic`
 - `scripts/package.sh` 打包时内嵌的 `gh-ost` 与 `restic`
-- 可选的容器镜像（`deploy/Dockerfile` 所在分支）及其预装客户端工具
+- 可选的容器镜像（仓库根目录 `Dockerfile`）及其预装客户端工具
 - dmsx 运行时通过 `exec` 或 SSH 在 dmsx 主机 / 数据库主机上调用的外部工具
 
-核对基线说明：当前工作树在 `feat/auto-20261215-7985bb56`（`c22f818`）。本声明同时覆盖即将合入的 M4（`feat/auto-20261214-8a9eb9d8`，restic 内嵌）、MySQL 物理备份（`feat/auto-20261214-83c841ae`，xtrabackup）和 MongoDB 驱动统计（`feat/auto-20261215-3959c4c3`，`go.mongodb.org/mongo-driver/v2/mongo`）相关组件；其中由待合入分支引入的项在表中单独标注。
+核对基线说明：2026-12-15 的仓库当前状态。本声明覆盖独立发行二进制、内嵌与随包分发的 `gh-ost` / `restic`、容器镜像，以及多库作用域、DDL 闸门与回滚、归档三段式、文件流式备份、MySQL 物理备份、部署加固、告警限制、MongoDB 驱动统计等功能的全部组件；由 MongoDB 驱动统计引入的 4 个 Go 模块单独列在 1.1 节。
 
 ## 核对方法
 
-1. **Go 依赖**：对 `./cmd/dmsx` 在 `darwin/arm64`、`darwin/amd64`、`linux/amd64`、`linux/arm64` 四个目标平台执行 `go list -deps`，取真正可达的模块（排除 `dmsx` 自身；共 76 个外部模块）。许可证逐条读取 Go 模块缓存 `$GOMODCACHE/<module>@<version>/LICENSE*` / `COPYING` 实际文件确认。待合入的 MongoDB 统计分支另增 4 个进入二进制的模块，一并列入。
+1. **Go 依赖**：对 `./cmd/dmsx` 在 `darwin/arm64`、`darwin/amd64`、`linux/amd64`、`linux/arm64` 四个目标平台执行 `go list -deps`，取真正可达的模块（排除 `dmsx` 自身；共 76 个外部模块）。许可证逐条读取 Go 模块缓存 `$GOMODCACHE/<module>@<version>/LICENSE*` / `COPYING` 实际文件确认。MongoDB 驱动统计另引入 4 个进入二进制的模块，列入 1.1 节。
 2. **前端依赖**：按 `web/package-lock.json` 在 `.local/` 副本中执行 `npm ci`，逐包读取 `node_modules/<package>/package.json` 的 `license` 字段确认。锁文件中 91 个包只有 3 个 `prod` 包进入构建产物，其余均在构建期使用。
 3. **内嵌工具**：版本与校验方式取自 `scripts/package.sh`；许可证读取上游对应版本的官方 `LICENSE` 文件。
 4. **运行时外部工具**：许可证逐条读取上游官方仓库的 `LICENSE` / `COPYING` / `README` 或官方许可页面确认。
@@ -93,7 +93,7 @@
 | `github.com/twpayne/go-geom` | v1.6.1 | BSD-2-Clause | <https://pkg.go.dev/github.com/twpayne/go-geom@v1.6.1> | 内嵌进二进制（Go 静态链接） |
 | `github.com/ugorji/go/codec` | v1.3.1 | MIT | <https://pkg.go.dev/github.com/ugorji/go/codec@v1.3.1> | 内嵌进二进制（Go 静态链接） |
 | `github.com/zeebo/xxh3` | v1.1.0 | BSD-2-Clause | <https://pkg.go.dev/github.com/zeebo/xxh3@v1.1.0> | 内嵌进二进制（Go 静态链接） |
-| `go.mongodb.org/mongo-driver/v2` | v2.5.0 | Apache-2.0 | <https://pkg.go.dev/go.mongodb.org/mongo-driver/v2@v2.5.0> | 内嵌进二进制（BSON 编解码；合并 3959 后亦含 MongoDB 驱动统计） |
+| `go.mongodb.org/mongo-driver/v2` | v2.5.0 | Apache-2.0 | <https://pkg.go.dev/go.mongodb.org/mongo-driver/v2@v2.5.0> | 内嵌进二进制（BSON 编解码与 MongoDB 驱动统计） |
 | `go.yaml.in/yaml/v3` | v3.0.5 | MIT OR Apache-2.0（按文件划分的双许可声明） | <https://pkg.go.dev/go.yaml.in/yaml/v3@v3.0.5> | 内嵌进二进制（Go 静态链接） |
 | `golang.org/x/crypto` | v0.58.0 | BSD-3-Clause | <https://pkg.go.dev/golang.org/x/crypto@v0.58.0> | 内嵌进二进制（Go 静态链接） |
 | `golang.org/x/net` | v0.61.0 | BSD-3-Clause | <https://pkg.go.dev/golang.org/x/net@v0.61.0> | 内嵌进二进制（Go 静态链接） |
@@ -109,16 +109,16 @@
 
 注：`go.mod` 中还有若干仅出现在测试或未达 `./cmd/dmsx` 的间接模块（例如 `github.com/bytedance/sonic`、`github.com/goccy/go-json`、`github.com/modern-go/*` 等），未进入二进制，因此未列入上表。
 
-### 1.1 待合入 MongoDB 驱动统计分支新增的 Go 依赖
+### 1.1 MongoDB 驱动统计新增的 Go 依赖
 
-`feat/auto-20261215-3959c4c3` 在 `internal/engine/mongo_stats.go` 直接导入 `go.mongodb.org/mongo-driver/v2/mongo` 与 `.../mongo/options`，合并后以下 4 个模块进入二进制。许可证已按模块缓存实际文件核对：
+`internal/engine/mongo_stats.go` 直接导入 `go.mongodb.org/mongo-driver/v2/mongo` 与 `.../mongo/options`，以下 4 个模块因此进入二进制。许可证已按模块缓存实际文件核对：
 
 | 名称 | 版本 | 许可证 | 来源地址 | 使用形式 |
 | --- | --- | --- | --- | --- |
-| `github.com/xdg-go/scram` | v1.2.0 | Apache-2.0 | <https://pkg.go.dev/github.com/xdg-go/scram@v1.2.0> | 内嵌进二进制（MongoDB 认证，合并后） |
-| `github.com/xdg-go/stringprep` | v1.0.4 | Apache-2.0 | <https://pkg.go.dev/github.com/xdg-go/stringprep@v1.0.4> | 内嵌进二进制（MongoDB 认证，合并后） |
-| `github.com/youmark/pkcs8` | v0.0.0-20240726163527-a2c0da244d78 | MIT | <https://pkg.go.dev/github.com/youmark/pkcs8@v0.0.0-20240726163527-a2c0da244d78> | 内嵌进二进制（MongoDB TLS 认证，合并后） |
-| `golang.org/x/sync` | v0.24.0 | BSD-3-Clause | <https://pkg.go.dev/golang.org/x/sync@v0.24.0> | 内嵌进二进制（并发辅助，合并后） |
+| `github.com/xdg-go/scram` | v1.2.0 | Apache-2.0 | <https://pkg.go.dev/github.com/xdg-go/scram@v1.2.0> | 内嵌进二进制（MongoDB 认证） |
+| `github.com/xdg-go/stringprep` | v1.0.4 | Apache-2.0 | <https://pkg.go.dev/github.com/xdg-go/stringprep@v1.0.4> | 内嵌进二进制（MongoDB 认证） |
+| `github.com/youmark/pkcs8` | v0.0.0-20240726163527-a2c0da244d78 | MIT | <https://pkg.go.dev/github.com/youmark/pkcs8@v0.0.0-20240726163527-a2c0da244d78> | 内嵌进二进制（MongoDB TLS 认证） |
+| `golang.org/x/sync` | v0.24.0 | BSD-3-Clause | <https://pkg.go.dev/golang.org/x/sync@v0.24.0> | 内嵌进二进制（并发辅助） |
 
 ---
 
@@ -160,12 +160,12 @@
 
 ## 3. 内嵌进发行二进制的独立工具（随包分发）
 
-`scripts/package.sh` 从官方 GitHub Release 下载并校验 `SHA256SUMS` 后，将二进制通过 Go `embed` 编进 `dist/dmsx`，同时在 `dist/` 保留一份独立文件。以下版本为脚本默认值。
+独立发行版由 `scripts/package.sh` 从官方 GitHub Release 下载并校验 `SHA256SUMS` 后，将二进制通过 Go `embed` 编进 `dist/dmsx`，同时在 `dist/` 保留一份独立文件。容器镜像只内嵌 `gh-ost`（镜像构建时下载），`restic` 用 `apt` 安装（见上表与第 4 节）。以下版本为脚本默认值。
 
 | 名称 | 版本 | 许可证 | 来源地址 | 使用形式 |
 | --- | --- | --- | --- | --- |
-| `gh-ost` | v1.1.11 | MIT | <https://github.com/github/gh-ost>（许可证：<https://github.com/github/gh-ost/blob/v1.1.11/LICENSE>） | 内嵌进 `dist/dmsx`（`ghostembed`；运行时解包到用户缓存目录执行），同时随包分发 `dist/gh-ost`；在线 DDL 使用 |
-| `restic` | 0.20.0 | BSD-2-Clause | <https://github.com/restic/restic>（许可证：<https://github.com/restic/restic/blob/v0.20.0/LICENSE>） | 内嵌进 `dist/dmsx`（`resticembed`；运行时解包到 `<DMSX_DATA>/.staging/tools/` 执行），同时随包分发 `dist/restic`；文件快照/校验/恢复使用（内嵌打包来自待合并的 `feat/auto-20261214-8a9eb9d8`） |
+| `gh-ost` | v1.1.11 | MIT | <https://github.com/github/gh-ost>（许可证：<https://github.com/github/gh-ost/blob/v1.1.11/LICENSE>） | 内嵌进 `dist/dmsx`（`ghostembed`；运行时解包到 `<DMSX_DATA>/.staging/tools/` 执行），同时随包分发 `dist/gh-ost`；在线 DDL 使用 |
+| `restic` | 0.20.0 | BSD-2-Clause | <https://github.com/restic/restic>（许可证：<https://github.com/restic/restic/blob/v0.20.0/LICENSE>） | 独立发行二进制内嵌 `restic`（`resticembed`；运行时解包到 `<DMSX_DATA>/.staging/tools/` 执行），同时随包分发 `dist/restic`；文件快照/校验/恢复使用。容器镜像例外：镜像用 `apt` 安装 Debian 的 `restic` 包，不内嵌二进制 |
 
 补充说明：
 
@@ -182,14 +182,14 @@
 | --- | --- | --- | --- | --- |
 | Percona XtraBackup（`xtrabackup`） | 未固定（运行时探测，需与 MySQL 服务器系列匹配） | GPL-2.0 | <https://github.com/percona/percona-xtrabackup>（8.4 分支 `LICENSE` 为 MySQL 8.4 Community GPLv2 许可手册；README 声明 GPLv2） | 可选：MySQL 物理备份时在数据库主机运行时调用（`--stream=xbstream`）；不内嵌、不随包分发 |
 | Percona Toolkit（`pt-online-schema-change`） | 未固定（参考文档为 3.7.2，需单独安装） | GPL-2.0（官方文档同时给出 Perl Artistic License 作为可选许可；仓库 `COPYING` 与 README 声明 GPLv2） | <https://github.com/percona/percona-toolkit>（`COPYING`：<https://github.com/percona/percona-toolkit/blob/3.x/COPYING>） | 可选：在线 DDL 的备选工具，运行时调用；不内嵌、不随包分发 |
-| MySQL 客户端（`mysql`、`mysqldump`） | 未固定（随部署环境或发行版安装版本） | GPL-2.0（含附加权限；`libmysqlclient` 另适用 Universal FOSS Exception 1.0） | <https://github.com/mysql/mysql-server>（8.4 分支 `LICENSE`） | 运行时调用：MySQL 逻辑备份（`mysqldump`）、恢复/查询/探活（`mysql`） |
-| MariaDB 客户端（`mariadb`、`mariadb-dump`） | 未固定（如 Debian `default-mysql-client` 提供的版本） | GPL-2.0 | <https://github.com/MariaDB/server>（11.4 分支 `COPYING`） | 运行时调用：MariaDB 逻辑备份（`mariadb-dump`）、恢复/查询/探活（`mariadb`）；容器镜像的 `default-mysql-client` 实际装入此客户端 |
+| MySQL 客户端（`mysql`、`mysqldump`） | 未固定（随部署环境或发行版安装版本） | GPL-2.0（含附加权限；`libmysqlclient` 另适用 Universal FOSS Exception 1.0） | <https://github.com/mysql/mysql-server>（8.4 分支 `LICENSE`） | 运行时调用，仅两处：计划切到 `dumpTool: client` 备用模式时做逻辑备份/恢复（`mysqldump` / `mysql`）；MySQL 物理备份在数据库主机上做远程辅助查询（`mysql`）。默认逻辑备份/恢复走 dmsx 自研协议实现，不调用客户端 |
+| MariaDB 客户端（`mariadb`、`mariadb-dump`） | 未固定（如 Debian `default-mysql-client` 提供的版本） | GPL-2.0 | <https://github.com/MariaDB/server>（11.4 分支 `COPYING`） | 运行时调用：仅在计划切到 `dumpTool: client` 备用模式时做逻辑备份/恢复（`mariadb-dump` / `mariadb`）；容器镜像的 `default-mysql-client` 实际装入此客户端 |
 | PostgreSQL 客户端工具（`psql`、`pg_dump`、`pg_restore`、`pg_basebackup`、`pg_receivewal`） | 未固定（随部署环境或发行版安装版本，如 Debian `postgresql-client`） | PostgreSQL License | <https://www.postgresql.org/about/licence/>（源码：<https://github.com/postgres/postgres>） | 运行时调用：PG 逻辑备份/恢复、查询/探活、物理 base backup、WAL 接收 |
 | MongoDB Database Tools（`mongodump`、`mongorestore`） | 未固定（容器镜像从 `mongo:8` 复制） | Apache-2.0 | <https://github.com/mongodb/mongo-tools>（`LICENSE`） | 运行时调用：MongoDB 备份/恢复/探活 |
 | MongoDB Shell（`mongosh`） | 未固定（容器镜像从 `mongo:8` 复制） | Apache-2.0 | <https://github.com/mongodb-js/mongosh>（`LICENSE`） | 运行时调用：MongoDB 探活/校验/创建备份账号脚本 |
 | rclone（`rclone`） | 未固定（需单独安装） | MIT | <https://github.com/rclone/rclone>（`COPYING`） | 可选：`rclone` 存储后端，运行时调用 `rcat` / `cat` / `deletefile` / `lsf` |
 
-容器镜像补充说明（Dockerfile 所在 `feat/auto-20261215-3959c4c3` 分支）：运行时镜像基于 Debian `bookworm-slim`，通过 `apt` 安装 `ca-certificates`、`tzdata`、`default-mysql-client`、`postgresql-client`、`restic`、`libgssapi-krb5-2`、`libgcc-s1`，并从 `mongo:8` 镜像复制 `mongodump`、`mongorestore`、`mongosh`。**除上表已核实的客户端工具外，镜像基础系统及 apt 传递依赖包的逐包许可证未核实**；若要分发容器镜像，应在实际镜像上生成 SBOM 并核对各发行版包的版权与许可证文件。
+容器镜像补充说明（仓库根目录 `Dockerfile`）：运行时镜像基于 Debian `bookworm-slim`，通过 `apt` 安装 `ca-certificates`、`tzdata`、`default-mysql-client`、`postgresql-client`、`restic`、`libgssapi-krb5-2`、`libgcc-s1`，并从 `mongo:8` 镜像复制 `mongodump`、`mongorestore`、`mongosh`。其中 `restic` 是 Debian 包（镜像构建不带 `resticembed`），不是内嵌二进制；`gh-ost` 来自镜像构建时下载并编进 `dmsx` 的发布包，同时在 `/usr/local/bin/gh-ost` 放了一份。**除上表已核实的客户端工具外，镜像基础系统及 apt 传递依赖包的逐包许可证未核实**；若要分发容器镜像，应在实际镜像上生成 SBOM 并核对各发行版包的版权与许可证文件。
 
 ---
 
@@ -225,7 +225,7 @@
    - 容器镜像若对外分发，需单独处理 Debian 基础镜像、apt 依赖和 `mongo:8` 复制进来的工具；本表对镜像基础系统与 apt 传递依赖的许可证标注为“未核实”。
 
 5. **dmsx 当前状态**
-   - 本仓库目前没有 `LICENSE` 文件；根目录 `NOTICE.md` 是免责声明与项目状态说明，不是许可证。
+   - 本仓库目前没有 `LICENSE` 文件；根目录 `NOTICE.md` 是免责声明与项目状态说明，不是许可证，也不是本文件：第三方组件、版本、许可证与使用形式的清单以本 `THIRD_PARTY_NOTICES.md` 为准。
    - 当前进二进制的 Go 依赖与前端运行依赖中**没有 GPL/AGPL 代码**（唯一 copyleft 为 MPL-2.0 的 `go-sql-driver/mysql`）；GPL 仅出现在运行时独立调用的外部工具中（`xtrabackup`、`pt-online-schema-change`、MySQL/MariaDB 客户端）。这为 dmsx 自身许可证选择保留了最大空间。
 
 ---

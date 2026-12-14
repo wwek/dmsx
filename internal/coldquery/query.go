@@ -16,6 +16,7 @@ import (
 	"github.com/marcboeker/go-duckdb/v2"
 
 	"dmsx/internal/archive"
+	"dmsx/internal/scratch"
 	"dmsx/internal/sqlident"
 )
 
@@ -37,7 +38,8 @@ type Request struct {
 	UseSSL    bool
 	SkipTLS   bool
 	Prefix    string
-	// StagingDir holds DuckDB spill files. Empty uses DMSX_DATA/.staging.
+	// StagingDir holds DuckDB spill files. Empty uses the shared scratch root
+	// (<DMSX_DATA>/.staging); it never falls back to the system temp directory.
 	StagingDir string
 	// MemoryLimitBytes caps DuckDB memory for this query. Zero uses
 	// DMSX_COLDQUERY_MEMORY_MB, then the 512 MiB default.
@@ -140,16 +142,17 @@ func openConfigured(ctx context.Context, req Request) (*sql.DB, int64, string, e
 	return db, limitBytes, tempDir, nil
 }
 
-// resolveStagingDir puts every DuckDB spill file under the dmsx data
-// directory's .staging, never in the system temporary directory.
+// resolveStagingDir puts every DuckDB spill file under the shared scratch
+// root (<DMSX_DATA>/.staging), never in the system temporary directory. An
+// explicit StagingDir overrides the root; without either the query refuses to
+// run rather than guessing a path outside the data directory.
 func resolveStagingDir(req Request) (string, error) {
 	dir := strings.TrimSpace(req.StagingDir)
 	if dir == "" {
-		data := strings.TrimSpace(os.Getenv("DMSX_DATA"))
-		if data == "" {
-			data = "data"
+		dir = strings.TrimSpace(scratch.Root())
+		if dir == "" {
+			return "", fmt.Errorf("cold query staging directory is not configured: the scratch root is not set")
 		}
-		dir = filepath.Join(data, ".staging")
 	}
 	abs, err := filepath.Abs(dir)
 	if err != nil {

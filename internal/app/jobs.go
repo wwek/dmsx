@@ -165,7 +165,7 @@ func (a *App) executeBackup(ctx context.Context, cfg BackupConfig, run BackupRun
 	now := time.Now().UTC()
 	run.Status = "running"
 	run.StartedAt = now
-	run.Parallel = lease.parallel()
+	run.SharedRun = lease.parallel()
 	_ = a.repo.Put(context.WithoutCancel(ctx), kindRun, run.ID, run)
 	err := a.backupOnce(ctx, &cfg, &run)
 	if err != nil && cfg.Method == "physical" && cfg.PhysicalCodec == "" && strings.Contains(err.Error(), "does not support compression") {
@@ -271,7 +271,7 @@ func (a *App) backupOnce(ctx context.Context, cfg *BackupConfig, run *BackupRun)
 	src.PhysicalCodec = cfg.PhysicalCodec
 	if cfg.Method != "physical" {
 		src.DumpMode = cfg.DumpTool
-		src.Parallel = cfg.Parallel
+		src.Parallel = cfg.DumpWorkers
 	}
 	src.ExcludeTables = cfg.ExcludeTables
 	src.IncludeSchemas = cfg.IncludeSchemas
@@ -419,12 +419,20 @@ func (a *App) saveRunManifest(ctx context.Context, cfg BackupConfig, db Database
 // snapshot block is the claim the run makes about the instant it read, and the
 // consistency line says the same thing in a sentence.
 func buildRunManifest(cfg BackupConfig, db Database, run BackupRun, snapshot *engine.MySQLSnapshot) RunManifest {
+	method := run.Method
+	if method == "" {
+		method = cfg.Method
+	}
+	if method == "" {
+		method = "logical"
+	}
 	manifest := RunManifest{
 		RunID:       run.ID,
 		ConfigID:    cfg.ID,
 		DatabaseID:  cfg.DatabaseID,
 		Instance:    db.Name,
 		Engine:      db.Engine,
+		Method:      method,
 		Encrypted:   cfg.Encrypted,
 		StartedAt:   run.StartedAt,
 		FinishedAt:  run.FinishedAt,

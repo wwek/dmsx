@@ -67,6 +67,8 @@ export type Messages = {
     title: string
     subtitle: string
     alert: string
+    stalePlan: string
+    staleNever: string
     setupTitle: string
     setupBody: string
     setupDatabase: string
@@ -379,6 +381,7 @@ export type Messages = {
     events: {
       BACKUP_SUCCESS: string
       BACKUP_FAILED: string
+      BACKUP_STALE: string
       HEALTH_UNAVAILABLE: string
       HEALTH_AVAILABLE: string
       RESTORE_SUCCESS: string
