@@ -23,7 +23,11 @@ func verifyRestore(ctx context.Context, src engine.Source) (string, error) {
 		}
 		return "tables=" + strings.TrimSpace(out), nil
 	case engine.MongoDB:
-		return "mongo restore completed", nil
+		stats, err := engine.QueryMongo(ctx, src)
+		if err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("collections=%d documents=%d", stats.Collections, stats.Documents), nil
 	default:
 		return "", fmt.Errorf("verify is not implemented for %s", src.Engine)
 	}
