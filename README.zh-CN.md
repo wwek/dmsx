@@ -28,6 +28,10 @@ dmsx 会导出、删除和替换你指定数据库里的数据。归档默认只
 
 备份过程中，运行 dmsx 的机器上不会再存一份完整文件。
 
+### 文件备份
+
+把运行 dmsx 这台机器上的目录打成快照，写进同一套存储，用 [restic](https://restic.net) 完成。快照就地读文件，只写仓库里还没有的分块，所以本机不留副本，同一棵树再跑一次不会新增数据。进度来自 restic 的 JSON 流：已完成文件数、已完成字节数、正在读的文件。计划可以定时跑，按保留策略保留若干快照；执行保留之前先出一份「会删哪些」的结果。校验会验仓库结构，按比例真读回存储的数据才能发现「分块在、但解不开」。恢复写到新目录，可以只取部分路径，需要时把每个恢复出来的文件与仓库逐字节核对。
+
 ### 历史数据归档
 
 按时间等条件，把一张表里的旧数据搬到归档存储。归档分三段：**暂存（stage）→ 清单（manifest）→ 清除（purge）**。
@@ -89,6 +93,7 @@ docker run -d --name dmsx \
 | 项目 | 范围 |
 | --- | --- |
 | 数据库 | MySQL、MariaDB、PostgreSQL（逻辑备份与物理备份）、MongoDB |
+| 文件 | restic 0.17 或更新；备份的是运行 dmsx 这台机器上的目录 |
 | 存储 | S3、七牛、本地目录、SFTP、FTP、Azure Blob、Google Drive、SMB、rclone |
 | 可以做的事 | 定时备份、多库勾选、保留清理、按库恢复、单表归档（暂存/清单/清除）、归档回灌、历史查询、大表 DDL |
 | 页面地址 | 默认 `127.0.0.1:8080`，用 `DMSX_ADDR` 修改 |
@@ -96,7 +101,7 @@ docker run -d --name dmsx \
 | 元数据仓库（repo） | 数据目录里的 SQLite（连接、计划、运行记录）。备份内容不进元数据仓库（repo） |
 | 登录 | 单人口令。哈希存在数据目录的库里，会话放在浏览器 cookie。口令不写进配置文件，也不用环境变量 |
 
-二进制运行时，本机需要有 `mysqldump`、`mariadb-dump`、`pg_dump`、`pg_basebackup`、`mongodump`。`scripts/package.sh` 打包时会下载 [gh-ost](https://github.com/github/gh-ost) 的官方发布包，校验后编进 `dist/dmsx`，并在 `dist/gh-ost` 再放一份。`pt-online-schema-change` 仍要单独安装。可以用 `DMSX_MYSQLDUMP`、`DMSX_GH_OST` 这类变量指定路径。
+二进制运行时，本机需要有 `mysqldump`、`mariadb-dump`、`pg_dump`、`pg_basebackup`、`mongodump` 和 `restic`。`scripts/package.sh` 打包时会下载 [gh-ost](https://github.com/github/gh-ost) 的官方发布包，校验后编进 `dist/dmsx`，并在 `dist/gh-ost` 再放一份。`pt-online-schema-change` 仍要单独安装。可以用 `DMSX_MYSQLDUMP`、`DMSX_GH_OST` 这类变量指定路径。
 
 ## 核心技术清单
 
@@ -106,7 +111,19 @@ docker run -d --name dmsx \
 
 一次运行覆盖几个库就传几个对象：单库运行沿用原来的键 `backups/<连接ID>/<时刻>_<运行ID>.sql.zst`；多库运行每个对象放在 `backups/<连接ID>/<时刻>_<运行ID>/<库名>.sql.zst`，同一个前缀下再写一份 `manifest.json`。保留策略按「一次运行」整体删除：过期运行的所有对象和它的 manifest 一起删，不留孤儿对象。运行中途失败时，已经传完的对象也会被删掉，失败运行不构成恢复点。
 
+PostgreSQL 逻辑恢复不再把整份 dump 落盘：先从存储把对象读一遍 `pg_restore -l`，用它生成「去掉扩展和 user mapping」的对象清单，再用 `-L` 加载，归档本身从标准输入读。只有 `-j` 需要可随机读的归档，这时才暂存到 `DMSX_DATA/.staging`（先检查剩余空间），加载结束即删。
+
 S3 和七牛同一时刻只传一块 16 MiB，满 1000 块就换下一个对象，最后写 manifest。PostgreSQL 物理备份是 `pg_basebackup --pgdata=- --format=tar`，可选重建 `backup_manifest` 侧车以支持 PG 17+ 增量链，也可开启 `pg_receivewal` 上传 WAL 段。密码写在权限 `0600` 的客户端配置里，不放进进程参数。SSH 只做本地端口转发。从未跑过的计划会立刻视为到期。
+
+### 文件快照
+
+一个文件计划在它的存储里独占一个 restic 仓库，位置是 `dmsx-files/<计划ID>`，所以一个计划的保留策略删不到别人的快照。仓库口令在保存计划时生成（也可以填一个已有仓库的口令），用 `master.key` 加密存放，运行时以 `RESTIC_PASSWORD_FILE` 交给 restic，指向 `DMSX_DATA/.staging` 下权限 `0600` 的文件；口令不进命令行参数，`ps` 看不到，调用结束就删掉。
+
+备份命令是 `restic backup --json --no-cache`：备份不需要缓存，关掉以后数据目录在一次备份期间不会长大。校验和恢复用 `<DMSX_DATA>/cache/restic`，dmsx 会把超过 512 MiB 的部分按最旧优先删掉，因为 restic 自己没有缓存上限。所有短命文件——restic 的口令文件、MySQL 与 PostgreSQL 客户端凭据文件、gh-ost 工作目录、并行恢复要暂存的归档——都落在 `DMSX_DATA/.staging` 下，用完即删，不写系统临时目录。
+
+计划读的是运行 dmsx 这台机器上的目录；别的机器上的目录要先挂载过来。
+
+保留策略翻译成 restic 自己的参数：`COUNT` → `--keep-last`，`TIME_PERIOD` → `--keep-within`（按天），`GFS` → `--keep-hourly`、`--keep-daily`、`--keep-weekly`、`--keep-monthly`、`--keep-yearly`。计划没开 `autoForget` 就不会自动删快照；在页面上执行时先按同一策略做一次演练，`prune`（真正回收空间、不可撤销的那一步）是单独的开关。`FOREVER` 策略保留全部快照，没有可删的东西。
 
 ### 归档与历史查询
 
@@ -143,15 +160,15 @@ MySQL 自己能原地改的语句根本不会落到工具上：dmsx 先试 `ALGO
 ```bash
 cd web && npm install && npm run build && cd ..
 go run ./cmd/dmsx
-go test ./...
-go test -tags e2e ./e2e
+TMPDIR=$PWD/.local/tmp go test ./...
+TMPDIR=$PWD/.local/tmp go test -tags e2e ./e2e
 ```
 
 控制台在 `web/`，技术栈是 Vite + React 19 + TypeScript，支持中英文。`npm run build` 输出到 `internal/server/ui`，`go build` 时嵌入。产物不进仓库：没构建过控制台的检出照样能编译，`/` 会给出怎么构建的说明（`internal/server/ui/.gitkeep` 让嵌入指令始终有效）。打包发布前要先构建控制台，否则二进制里没有界面。HTTP API 使用 Gin。
 
 推送和 pull request 会跑这两条。
 
-需要 Go 1.26。e2e 用 `e2e/docker-compose.yml` 拉起 MySQL 8.4，再做一次逻辑备份、三段式归档（暂存 → 清单 → 清除）、进程被杀后续做、回灌与历史查询。数据写在 `e2e/.local/` 下，不落到系统盘。
+需要 Go 1.26。e2e 用 `e2e/docker-compose.yml` 拉起 MySQL 8.4 和 PostgreSQL 16，再做逻辑备份、三段式归档（暂存 → 清单 → 清除）、进程被杀后续做、回灌与历史查询，以及文件快照和 PostgreSQL 恢复。文件备份与 PostgreSQL 用例还需要 `restic` 和 PostgreSQL 客户端工具（`DMSX_PG_BIN` 指向放这些工具的目录），缺了会跳过。测试创建的所有文件都在 `e2e/.local` 下，该目录不进版本库。
 
 ## 致谢
 

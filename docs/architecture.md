@@ -1,6 +1,6 @@
 # Architecture
 
-dmsx is one process. It backs up MySQL, MariaDB, PostgreSQL and MongoDB, archives old MySQL rows, answers cold queries, and runs online DDL. The browser talks to that same process over a Gin HTTP API. The console is a Vite + React build, made by `npm run build` in `web/` and embedded from `internal/server/ui` at compile time; the bundle is not in the repository, and `internal/server/ui/.gitkeep` is what keeps the embed directive valid in a checkout that never built it.
+dmsx is one process. It backs up MySQL, MariaDB, PostgreSQL and MongoDB, snapshots directories with restic, archives old MySQL rows, answers cold queries, and runs online DDL. The browser talks to that same process over a Gin HTTP API. The console is a Vite + React build, made by `npm run build` in `web/` and embedded from `internal/server/ui` at compile time; the bundle is not in the repository, and `internal/server/ui/.gitkeep` is what keeps the embed directive valid in a checkout that never built it.
 
 The shape follows the decisions in Databasus that stay useful for a single-operator tool: one process owns the work, dump bytes never land in a local staging file, engine code does not know about HTTP, and secrets are encrypted at rest. dmsx reimplements those behaviors in its own packages. Databasus under `.local/databasus` is a reference for behavior, not a tree to copy.
 
@@ -15,6 +15,7 @@ dmsx process
    SQLite metadata repo + master key
    │
    ├── database client tools (mysqldump, pg_dump, pg_basebackup, mongodump, gh-ost)
+   ├── restic (file snapshots)
    └── storage (filesystem, S3, GCS, Azure, OSS, Swift, SSH, Qiniu)
 ```
 
@@ -38,6 +39,8 @@ Dependencies point one way: `cmd/dmsx` → `internal/app` → engines, storage, 
 | `internal/storage` | destinations |
 | `internal/schedule`, `internal/retention` | when a plan runs, which copies stay |
 | `internal/streamcrypt`, `internal/secret` | backup encryption and field encryption |
+| `internal/filebackup` | the restic client: repository, snapshots, check, forget, restore, diff |
+| `internal/scratch` | the one place a short-lived file is created: under the data directory |
 | `internal/archive`, `internal/coldquery`, `internal/onlineddl` | the other two jobs |
 
 `internal/engine` does not import `internal/app` or `internal/server`. A storage implementation does not know which database produced the bytes.
@@ -65,7 +68,7 @@ What the operator can do with a finished backup:
 
 - download it, one object per database
 - delete the record and the objects it owns
-- restore MySQL, MariaDB, PostgreSQL custom dumps and MongoDB archives into a target that is not saved. A run with several databases asks which one to restore, and only that database is written. A PostgreSQL custom restore leaves ownership and grants to the restoring role, and skips extension and user-mapping entries.
+- restore MySQL, MariaDB, PostgreSQL custom dumps and MongoDB archives into a target that is not saved. A run with several databases asks which one to restore, and only that database is written. A PostgreSQL custom restore leaves ownership and grants to the restoring role, and skips extension and user-mapping entries. It streams: one pass of `pg_restore -l` builds the object list, and a second pass loads it with `-L`, which reads the archive from standard input. Only `-j` needs a seekable archive, and that path stages the dump under `DMSX_DATA/.staging` after checking the free space and removes it when the load ends.
 - leave a physical base backup as a tar download
 
 A plan can be hourly, daily, weekly, monthly or cron. Retention is a count, a time window, or GFS. A failed plan retries until its limit. Deleting a database deletes its plans, its backup records, its backup objects, its archive jobs and its WAL segments.
@@ -75,6 +78,22 @@ The size of a running backup is written back about every five seconds.
 A plan, database or storage target can be edited in place. Empty secret fields on update keep the previous sealed values.
 
 Physical plans can enable WAL archiving with `pg_receivewal`. Completed segments upload under `wal/{databaseId}/`. PITR is operator-driven from the base backup tar, incremental chain, and those segments.
+
+## File backups
+
+A file plan names directories on the machine that runs dmsx, a storage destination, a schedule and a retention policy. The plan owns one restic repository inside that storage at `dmsx-files/<planID>`, so a retention run on one plan cannot forget another plan's snapshots.
+
+`internal/filebackup` is a thin client over the binary: it builds the environment (`RESTIC_REPOSITORY`, `RESTIC_PASSWORD_FILE`, `RESTIC_CACHE_DIR`, the backend credentials) and passes the subcommand and its flags. The repository password is generated when the plan is saved or supplied to open an existing repository, sealed with `master.key`, and written to a mode `0600` file for one call. It never reaches an argument.
+
+A backup is `restic backup --json`. The JSON lines carry the progress (files done, bytes done, the files being read) and end with a summary holding the snapshot id and how much was added to the repository. Exit code 3 means the snapshot exists and some source files could not be read; the run is recorded as `partial` with those files named, never as `success`. A run that is interrupted exits 130 and creates no snapshot.
+
+Nothing of the source is copied on the way: restic reads the files in place and writes the chunks the repository does not hold. The backup runs with `--no-cache`, so the data directory does not grow while one runs. Checks, restores and diffs use `<DMSX_DATA>/cache/restic`, and `TrimCache` keeps that under 512 MiB by deleting the oldest files, because restic has no cache limit.
+
+A check is `restic check`, and `--read-data-subset=N%` reads and decrypts that share of the stored data — the part that catches a chunk which exists but cannot be decrypted. A restore is `restic restore --target`, into a directory that must be new or explicitly allowed to be non-empty, with optional `--include` paths and `--verify`. A retention run translates the plan's policy into `forget` flags and reports the snapshots it keeps and removes; it removes nothing unless the operator applies it, and `prune` is a separate switch. The acceptance evidence for this surface, and what it does not do yet, is in `docs/m4-file-backup.md`.
+
+## Short-lived files
+
+Every client credential file, tool work directory and staged archive is created through `internal/scratch`, whose root is `<DMSX_DATA>/.staging`. That covers the MySQL and MariaDB `--defaults-file`, the PostgreSQL `pgpass`, the gh-ost work directory and socket, the stage for a parallel restore, and the restic password file. Each one is removed by the call that needed it. A helper that asks before the root is set fails instead of falling back to the system temp directory.
 
 ## Sign-in
 
