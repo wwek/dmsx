@@ -161,7 +161,7 @@ func TestShellQuoteKeepsAPathInOnePiece(t *testing.T) {
 }
 
 func TestUnpackScriptRefusesADirectoryWithContent(t *testing.T) {
-	script := unpackMySQLScript("/restore/qa")
+	script := unpackMySQLScript(Source{}, "/restore/qa")
 	if strings.Contains(script, "rm -rf") {
 		t.Fatalf("the restore deletes something:\n%s", script)
 	}
@@ -222,5 +222,40 @@ func TestMariaDBPhysicalIsRefused(t *testing.T) {
 	_, err := Dump(context.Background(), Source{Engine: MariaDB, Physical: true}, io.Discard)
 	if err == nil || !strings.Contains(err.Error(), "mariabackup") {
 		t.Fatalf("want a refusal that names mariabackup, got %v", err)
+	}
+}
+
+// The paths that describe the backup come from the server itself, so the
+// statement has to run where the server is, not on the machine running dmsx.
+func TestPhysicalServerPathsAreReadOnTheDatabaseHost(t *testing.T) {
+	remote := &scriptedRemote{replies: []scriptedReply{{
+		out: "/var/lib/mysql\t/var/run/mysqld/mysqld.sock\n",
+	}}}
+	src := Source{
+		Engine:   MySQL,
+		Host:     "127.0.0.1",
+		Port:     3306,
+		User:     "root",
+		Password: "s3cr3t",
+		Remote:   remote,
+	}
+	datadir, socket, err := physicalMySQLServer(context.Background(), src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if datadir != "/var/lib/mysql" || socket != "/var/run/mysqld/mysqld.sock" {
+		t.Fatalf("paths are %q and %q", datadir, socket)
+	}
+	if len(remote.calls) != 1 {
+		t.Fatalf("want one command on the host, got %d", len(remote.calls))
+	}
+	if !strings.Contains(remote.calls[0], "SELECT @@datadir, @@socket") {
+		t.Fatalf("the host was asked %q", remote.calls[0])
+	}
+	if strings.Contains(remote.calls[0], "s3cr3t") {
+		t.Fatal("the password reached the command line on the database host")
+	}
+	if len(remote.stdins) != 1 || remote.stdins[0] != myCNFText(src, false) {
+		t.Fatalf("the login did not travel on stdin: %q", remote.stdins)
 	}
 }

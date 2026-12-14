@@ -106,6 +106,18 @@ func writeMyCNF(src Source, maria bool) (*mycnf, error) {
 		os.RemoveAll(dir)
 		return nil, err
 	}
+	body := myCNFText(src, maria)
+	if err := os.WriteFile(filepath.Join(dir, ".my.cnf"), []byte(body), 0o600); err != nil {
+		os.RemoveAll(dir)
+		return nil, err
+	}
+	return &mycnf{dir: dir}, nil
+}
+
+// myCNFText is the option file the MySQL clients read their login from. It
+// also travels to the database host over a command's stdin, so the password
+// never appears in an argument list on either machine.
+func myCNFText(src Source, maria bool) string {
 	ssl := "ssl-mode=DISABLED"
 	if maria {
 		ssl = "ssl=false"
@@ -117,13 +129,8 @@ func writeMyCNF(src Source, maria bool) (*mycnf, error) {
 	}
 	password := strings.ReplaceAll(src.Password, `\`, `\\`)
 	password = strings.ReplaceAll(password, `"`, `\"`)
-	body := fmt.Sprintf("[client]\nuser=%s\npassword=\"%s\"\nhost=%s\nport=%d\n%s\n",
+	return fmt.Sprintf("[client]\nuser=%s\npassword=\"%s\"\nhost=%s\nport=%d\n%s\n",
 		src.User, password, src.Host, src.Port, ssl)
-	if err := os.WriteFile(filepath.Join(dir, ".my.cnf"), []byte(body), 0o600); err != nil {
-		os.RemoveAll(dir)
-		return nil, err
-	}
-	return &mycnf{dir: dir}, nil
 }
 
 func (c *mycnf) arg() string { return "--defaults-file=" + filepath.Join(c.dir, ".my.cnf") }

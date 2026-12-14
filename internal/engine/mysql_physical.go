@@ -81,6 +81,19 @@ func remoteOf(src Source) Remote {
 	return localShell{}
 }
 
+// toolCommand is the command a generated script calls. A script that runs here
+// resolves the tool the way the rest of the engine does, so DMSX_XTRABACKUP and
+// friends point at a copy; a script on the database host uses its PATH.
+func toolCommand(src Source, name string) string {
+	if src.Remote != nil {
+		return name
+	}
+	if path, err := look(name); err == nil {
+		return shellQuote(path)
+	}
+	return name
+}
+
 // MySQLPhysicalFormat names the stored object of a MySQL physical backup.
 const MySQLPhysicalFormat = "mysql-xbstream"
 
@@ -96,7 +109,7 @@ func dumpMySQLPhysical(ctx context.Context, src Source, output io.Writer) (Forma
 		return Format{}, err
 	}
 	login := xtrabackupLogin(src, socket)
-	cmd, err := remote.Start(ctx, xtrabackupBackupScript(datadir, src.Parallel), strings.NewReader(login))
+	cmd, err := remote.Start(ctx, xtrabackupBackupScript(toolCommand(src, "xtrabackup"), datadir, src.Parallel), strings.NewReader(login))
 	if err != nil {
 		return Format{}, fmt.Errorf("start xtrabackup: %w", err)
 	}
@@ -155,7 +168,7 @@ func xtrabackupLogin(src Source, socket string) string {
 	return strings.Join(lines, "\n") + "\n"
 }
 
-func xtrabackupBackupScript(datadir string, parallel int) string {
+func xtrabackupBackupScript(bin, datadir string, parallel int) string {
 	threads := parallel
 	if threads < 1 {
 		threads = 1
@@ -170,34 +183,78 @@ func xtrabackupBackupScript(datadir string, parallel int) string {
 		`trap 'rm -rf "$d"' EXIT HUP INT TERM`,
 		`cat > "$d/xb.cnf"`,
 		`mkdir -p "$d/target" "$d/tmp"`,
-		"xtrabackup --defaults-extra-file=\"$d/xb.cnf\" --datadir=" + shellQuote(datadir) +
-			" --backup --stream=xbstream --no-timestamp --parallel=" + strconv.Itoa(threads) +
+		bin + " --defaults-extra-file=\"$d/xb.cnf\" --datadir=" + shellQuote(datadir) +
+			" --backup --stream=xbstream --parallel=" + strconv.Itoa(threads) +
 			" --target-dir=\"$d/target\" --tmpdir=\"$d/tmp\"",
 	}, "\n") + "\n"
 }
 
-// checkXtrabackup refuses a tool whose series does not match the server. A
-// mismatch is the single most common way to get a backup that cannot be
-// prepared, and Percona ships one build per server series.
-func checkXtrabackup(ctx context.Context, remote Remote, src Source) error {
-	cmd, err := remote.Start(ctx, "xtrabackup --version", nil)
+// XtrabackupProbe answers whether the physical mode can run for a server. The
+// tool is optional: a host without it keeps logical backups and says so
+// instead of failing a run later.
+type XtrabackupProbe struct {
+	Available bool   `json:"available"`
+	Reason    string `json:"reason,omitempty"`
+	Tool      string `json:"tool,omitempty"`
+	Server    string `json:"server,omitempty"`
+}
+
+// ProbeXtrabackup asks the database host for its XtraBackup release and
+// compares its series with the server's. A host that cannot be reached is an
+// error: dmsx then knows nothing about the tool, and must not claim either way.
+func ProbeXtrabackup(ctx context.Context, src Source) (XtrabackupProbe, error) {
+	cmd, err := remoteOf(src).Start(ctx, toolCommand(src, "xtrabackup")+" --version", nil)
 	if err != nil {
-		return fmt.Errorf("xtrabackup is not reachable on the database host: %w", err)
+		return XtrabackupProbe{}, err
 	}
 	_, _ = io.Copy(io.Discard, cmd)
 	waitErr := cmd.Wait()
-	version := cmd.Stderr()
+	output := cmd.Stderr()
 	_ = cmd.Close()
-	if waitErr != nil {
-		return fmt.Errorf("xtrabackup --version failed on the database host; install Percona XtraBackup for MySQL %s: %s", src.Version, waitErr)
+	return readXtrabackupVersion(output, waitErr, src.Version), nil
+}
+
+// readXtrabackupVersion turns the tool's answer into a verdict. xtrabackup
+// prints its banner on stderr and exits non-zero only when the binary is not
+// there at all, which is why a missing tool and a mismatched one read
+// differently.
+func readXtrabackupVersion(output string, runErr error, serverVersion string) XtrabackupProbe {
+	server := seriesOf(serverVersion)
+	probe := XtrabackupProbe{Server: server}
+	if runErr != nil {
+		probe.Reason = fmt.Sprintf("xtrabackup is not installed on the database host (the login must find it on PATH); install Percona XtraBackup for MySQL %s", serverVersion)
+		if text := strings.TrimSpace(strings.Split(output, "\n")[0]); text != "" {
+			probe.Reason += ": " + text
+		}
+		return probe
 	}
-	tool := parseXtrabackupVersion(version)
-	server := seriesOf(src.Version)
-	if tool == "" || server == "" {
-		return nil
+	probe.Tool = parseXtrabackupVersion(output)
+	if probe.Tool == "" {
+		probe.Tool = "unknown"
 	}
-	if tool != server {
-		return fmt.Errorf("the database host runs xtrabackup %s but the server is %s; install the %s build of Percona XtraBackup", tool, src.Version, server)
+	if probe.Tool == "unknown" || server == "" {
+		// A banner dmsx cannot read is not evidence of a mismatch.
+		probe.Available = true
+		return probe
+	}
+	if probe.Tool != server {
+		probe.Reason = fmt.Sprintf("the database host runs xtrabackup %s but the server is %s; install the %s build of Percona XtraBackup", probe.Tool, serverVersion, server)
+		return probe
+	}
+	probe.Available = true
+	return probe
+}
+
+// checkXtrabackup refuses a tool that is missing or of another series. A
+// mismatch is the most common way to get a backup that cannot be prepared, and
+// Percona ships one build per server series.
+func checkXtrabackup(ctx context.Context, remote Remote, src Source) error {
+	probe, err := ProbeXtrabackup(ctx, Source{Version: src.Version, Remote: remote})
+	if err != nil {
+		return fmt.Errorf("xtrabackup is not reachable on the database host: %w", err)
+	}
+	if !probe.Available {
+		return fmt.Errorf("%s", probe.Reason)
 	}
 	return nil
 }
@@ -241,7 +298,7 @@ func UnpackMySQLPhysical(ctx context.Context, src Source, input io.Reader) error
 	if err != nil {
 		return err
 	}
-	cmd, err := remoteOf(src).Start(ctx, unpackMySQLScript(target.DataDir), input)
+	cmd, err := remoteOf(src).Start(ctx, unpackMySQLScript(src, target.DataDir), input)
 	if err != nil {
 		return fmt.Errorf("start xbstream: %w", err)
 	}
@@ -261,15 +318,15 @@ func UnpackMySQLPhysical(ctx context.Context, src Source, input io.Reader) error
 
 // unpackMySQLScript refuses a directory that already holds files. A restore
 // never overwrites a data directory that has content.
-func unpackMySQLScript(datadir string) string {
+func unpackMySQLScript(src Source, datadir string) string {
 	quoted := shellQuote(datadir)
 	return strings.Join([]string{
 		"set -e",
 		"umask 077",
 		`if [ -e ` + quoted + ` ] && [ -n "$(ls -A ` + quoted + ` 2>/dev/null)" ]; then echo "target data directory is not empty" >&2; exit 3; fi`,
 		`mkdir -p ` + quoted,
-		`xbstream -x -C ` + quoted,
-		`xtrabackup --prepare --target-dir=` + quoted,
+		toolCommand(src, "xbstream") + " -x -C " + quoted,
+		toolCommand(src, "xtrabackup") + " --prepare --target-dir=" + quoted,
 	}, "\n") + "\n"
 }
 
@@ -287,7 +344,7 @@ func StartMySQLCopy(ctx context.Context, src Source) error {
 	if user == "" {
 		user = "mysql"
 	}
-	cmd, err := remoteOf(src).Start(ctx, mysqldStartScript(target, user), nil)
+	cmd, err := remoteOf(src).Start(ctx, mysqldStartScript(toolCommand(src, "mysqld"), target, user), nil)
 	if err != nil {
 		return err
 	}
@@ -300,10 +357,10 @@ func StartMySQLCopy(ctx context.Context, src Source) error {
 	return nil
 }
 
-func mysqldStartScript(target PhysicalRestore, user string) string {
+func mysqldStartScript(bin string, target PhysicalRestore, user string) string {
 	return strings.Join([]string{
 		"set -e",
-		"nohup mysqld --no-defaults --user=" + shellQuote(user) +
+		"nohup " + bin + " --no-defaults --user=" + shellQuote(user) +
 			" --datadir=" + shellQuote(target.DataDir) +
 			" --port=" + strconv.Itoa(target.Port) +
 			" --bind-address=127.0.0.1 --mysqlx=0 --skip-replica-start" +

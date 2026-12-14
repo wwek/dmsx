@@ -207,3 +207,10 @@ func probeCompression(ctx context.Context, bin string, base []string, database s
 	}
 	return nil
 }
+
+// LookupTool reports whether one of the client tools is on this machine. The
+// console asks before it offers a mode whose tool is missing.
+func LookupTool(name string) error {
+	_, err := look(name)
+	return err
+}
