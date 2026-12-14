@@ -21,6 +21,7 @@ func TestResetPasswordEndsOpenSessions(t *testing.T) {
 
 	call := func(method, path, body string, cookie *http.Cookie) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.RemoteAddr = "127.0.0.1:12345"
 		if cookie != nil {
 			req.AddCookie(cookie)
 		}

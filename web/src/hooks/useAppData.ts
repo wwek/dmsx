@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import { api } from '../api'
 import { loadWithError } from '../lib/load'
+import type { StalePlan } from '../lib/staleness'
 import type {
   ArchiveJob,
   ArchivePlan,
@@ -30,6 +31,7 @@ export type AppData = {
   health: HealthCheck[]
   audit: AuditEntry[]
   walSegments: WalSegment[]
+  stalePlans: StalePlan[]
 }
 
 const empty: AppData = {
@@ -45,6 +47,7 @@ const empty: AppData = {
   health: [],
   audit: [],
   walSegments: [],
+  stalePlans: [],
 }
 
 export function useAppData(session: Session | null) {
@@ -65,6 +68,7 @@ export function useAppData(session: Session | null) {
       health,
       audit,
       walSegments,
+      stalePlans,
     ] = await Promise.all([
       api<Database[]>('/api/databases'),
       api<Storage[]>('/api/storages'),
@@ -78,6 +82,7 @@ export function useAppData(session: Session | null) {
       api<HealthCheck[]>('/api/healthchecks'),
       api<AuditEntry[]>('/api/audit'),
       api<WalSegment[]>('/api/wal/segments'),
+      api<StalePlan[]>('/api/backups/stale'),
     ])
     setAppData({
       databases,
@@ -92,6 +97,7 @@ export function useAppData(session: Session | null) {
       health,
       audit,
       walSegments,
+      stalePlans,
     })
   }, [])
 

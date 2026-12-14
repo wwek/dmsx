@@ -27,6 +27,7 @@ func TestS3GlobUsesPrefixAndSkipTLS(t *testing.T) {
 }
 
 func TestLocalParquetQuery(t *testing.T) {
+	t.Setenv("DMSX_DATA", filepath.Join(t.TempDir(), "data"))
 	dir := t.TempDir()
 	path := filepath.Join(dir, "2024_archive.parquet")
 	file, err := os.Create(path)
@@ -69,6 +70,7 @@ func TestLocalParquetQuery(t *testing.T) {
 // archive, and it must not be able to read the settings of the session,
 // which carry the storage secret.
 func TestQueryRejectsFiltersThatReachOutsideTheArchive(t *testing.T) {
+	t.Setenv("DMSX_DATA", filepath.Join(t.TempDir(), "data"))
 	dir := t.TempDir()
 	path := filepath.Join(dir, "2024_archive.parquet")
 	file, err := os.Create(path)

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -25,15 +26,16 @@ type session struct {
 }
 
 type sessions struct {
-	mu   sync.Mutex
-	open map[string]session
+	mu      sync.Mutex
+	open    map[string]session
+	limiter *loginLimiter
 	// changedAt is when the operator password last changed; a session issued
 	// before it is no longer valid.
 	changedAt func(context.Context) time.Time
 }
 
 func newSessions(changedAt func(context.Context) time.Time) *sessions {
-	return &sessions{open: map[string]session{}, changedAt: changedAt}
+	return &sessions{open: map[string]session{}, limiter: newLoginLimiter(), changedAt: changedAt}
 }
 
 func (s *sessions) issue() (string, error) {
@@ -111,6 +113,10 @@ func registerSession(r gin.IRoutes, application *app.App, store *sessions) {
 		c.JSON(http.StatusOK, gin.H{"configured": configured, "authenticated": authenticated, "version": version.Version})
 	})
 	r.POST("/api/setup", func(c *gin.Context) {
+		if !localRequest(c.Request) {
+			c.JSON(http.StatusForbidden, gin.H{"error": "首次初始化只允许在本机进行"})
+			return
+		}
 		var body struct {
 			Password string `json:"password"`
 		}
@@ -130,14 +136,26 @@ func registerSession(r gin.IRoutes, application *app.App, store *sessions) {
 		if !bindJSON(c, &body) {
 			return
 		}
+		source := clientAddr(c.Request)
+		if wait, blocked := store.limiter.blocked(source, time.Now()); blocked {
+			seconds := int(wait.Seconds())
+			if seconds < 1 {
+				seconds = 1
+			}
+			c.Header("Retry-After", strconv.Itoa(seconds))
+			c.JSON(http.StatusTooManyRequests, gin.H{"error": "口令错误次数过多，请稍后再试"})
+			return
+		}
 		if err := application.CheckOperatorPassword(c.Request.Context(), body.Password); err != nil {
 			if errors.Is(err, app.ErrPassword) {
-				application.Audit(c.Request.Context(), "session.refused", "wrong password from "+clientAddr(c.Request))
+				store.limiter.fail(source, time.Now())
+				application.Audit(c.Request.Context(), "session.refused", "wrong password from "+source)
 			}
 			writeError(c, err)
 			return
 		}
-		application.Audit(c.Request.Context(), "session.open", "signed in from "+clientAddr(c.Request))
+		store.limiter.succeed(source)
+		application.Audit(c.Request.Context(), "session.open", "signed in from "+source)
 		token, err := store.issue()
 		if err != nil {
 			writeError(c, err)
@@ -175,6 +193,7 @@ func registerSession(r gin.IRoutes, application *app.App, store *sessions) {
 		c.SetCookie(sessionCookie, "", -1, "/", "", false, true)
 		c.JSON(http.StatusOK, gin.H{"ok": true})
 	})
+	registerBackupStale(r, application)
 }
 
 func clientAddr(r *http.Request) string {
@@ -183,6 +202,31 @@ func clientAddr(r *http.Request) string {
 		return r.RemoteAddr
 	}
 	return host
+}
+
+// localRequest reports whether the TCP source is the loopback interface. When
+// a reverse proxy sits on the same host, its forwarded client header must also
+// be loopback, otherwise the first-run setup would be open through the proxy.
+func localRequest(r *http.Request) bool {
+	if !isLoopback(clientAddr(r)) {
+		return false
+	}
+	if forwarded := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); forwarded != "" {
+		for _, part := range strings.Split(forwarded, ",") {
+			if !isLoopback(strings.TrimSpace(part)) {
+				return false
+			}
+		}
+	}
+	if real := strings.TrimSpace(r.Header.Get("X-Real-IP")); real != "" && !isLoopback(real) {
+		return false
+	}
+	return true
+}
+
+func isLoopback(address string) bool {
+	ip := net.ParseIP(address)
+	return ip != nil && ip.IsLoopback()
 }
 
 func authStatus(err error) int {

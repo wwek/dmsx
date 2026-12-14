@@ -3,17 +3,19 @@ import type { Section } from '../constants/nav'
 import { HealthBadge } from '../components/HealthBadge'
 import { useI18n } from '../i18n'
 import { formatBytes } from '../lib/format'
+import type { StalePlan } from '../lib/staleness'
 
 type Props = {
   databases: Database[]
   storages: Storage[]
   configs: BackupConfig[]
   runs: BackupRun[]
+  stalePlans: StalePlan[]
   healthOf: (id: string) => HealthCheck
   onSection: (section: Section) => void
 }
 
-export function OverviewPage({ databases, storages, configs, runs, healthOf, onSection }: Props) {
+export function OverviewPage({ databases, storages, configs, runs, stalePlans, healthOf, onSection }: Props) {
   const { t, format, when, locale } = useI18n()
   const down = databases.filter((db) => healthOf(db.id).status === 'UNAVAILABLE')
   const nameSep = locale === 'zh' ? '、' : ', '
@@ -29,6 +31,13 @@ export function OverviewPage({ databases, storages, configs, runs, healthOf, onS
 
   return (
     <>
+      {stalePlans.map((plan) => (
+        <p className="alert" key={plan.configId}>
+          {locale === 'zh'
+            ? `备份计划已过期：${plan.name}（${plan.databaseName}）· 最近成功：${plan.lastSuccessAt ? when(plan.lastSuccessAt) : '从未成功'}`
+            : `Backup plan stale: ${plan.name} (${plan.databaseName}) · last success: ${plan.lastSuccessAt ? when(plan.lastSuccessAt) : 'never'}`}
+        </p>
+      ))}
       {down.length ? (
         <p className="alert">
           {format(t.overview.alert, { n: down.length, names: down.map((db) => db.name).join(nameSep) })}

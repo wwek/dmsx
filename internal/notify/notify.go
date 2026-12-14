@@ -21,6 +21,7 @@ type Event string
 const (
 	EventBackupSuccess  Event = "BACKUP_SUCCESS"
 	EventBackupFailed   Event = "BACKUP_FAILED"
+	EventBackupStale    Event = "BACKUP_STALE"
 	EventHealthDown     Event = "HEALTH_UNAVAILABLE"
 	EventHealthUp       Event = "HEALTH_AVAILABLE"
 	EventRestoreSuccess Event = "RESTORE_SUCCESS"
@@ -35,7 +36,7 @@ const (
 // Events lists every event a channel can subscribe to. EventTest is not one of
 // them; a test message is always delivered.
 var Events = []Event{
-	EventBackupSuccess, EventBackupFailed,
+	EventBackupSuccess, EventBackupFailed, EventBackupStale,
 	EventHealthDown, EventHealthUp,
 	EventRestoreSuccess, EventRestoreFailed,
 	EventArchiveSuccess, EventArchiveFailed,
