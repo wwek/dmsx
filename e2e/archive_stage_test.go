@@ -81,13 +81,14 @@ func newArchiveHarness(t *testing.T) *archiveHarness {
 func (h *archiveHarness) start() {
 	h.t.Helper()
 	server := exec.Command(h.bin)
-	server.Env = append(os.Environ(), "DMSX_ADDR=127.0.0.1:18080", "DMSX_DATA="+h.dataDir)
+	addr := serverAddr(h.t)
+	server.Env = append(os.Environ(), "DMSX_ADDR="+addr, "DMSX_DATA="+h.dataDir)
 	server.Stdout, server.Stderr = os.Stdout, os.Stderr
 	if err := server.Start(); err != nil {
 		h.t.Fatal(err)
 	}
 	h.server = server
-	waitHealthy(h.t, "http://127.0.0.1:18080/api/health")
+	waitHealthy(h.t, baseURL+"/api/health")
 	if !h.signedIn {
 		signIn(h.t)
 		h.signedIn = true
@@ -124,7 +125,7 @@ func (h *archiveHarness) stop() {
 func (h *archiveHarness) bootstrap() (databaseID, storageID string) {
 	h.t.Helper()
 	database := postJSON(h.t, "/api/databases", map[string]any{
-		"name": "shop", "engine": "mysql", "host": "127.0.0.1", "port": 13306,
+		"name": "shop", "engine": "mysql", "host": "127.0.0.1", "port": e2eMySQLPort(),
 		"username": "root", "password": "dmsx-e2e", "database": "shop", "version": "8.4",
 	})
 	storage := postJSON(h.t, "/api/storages", map[string]any{
@@ -543,8 +544,8 @@ func TestArchiveThrottlesAndStopsOnSentinel(t *testing.T) {
 	sleeper.Add(1)
 	go func() {
 		defer sleeper.Done()
-		_ = exec.Command("docker", "compose", "-f", "docker-compose.yml", "-p", "dmsx-e2e", "exec", "-T", "mysql",
-			"mysql", "-uroot", "-pdmsx-e2e", "-e", "SELECT SLEEP(8)").Run()
+		_ = exec.Command("docker", e2eCompose("exec", "-T", "mysql",
+			"mysql", "-uroot", "-pdmsx-e2e", "-e", "SELECT SLEEP(8)")...).Run()
 	}()
 	waitUntil(t, "the sleeping query to hold a thread", 60*time.Second, func() bool {
 		return mysqlScalar(t, "SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE INFO LIKE 'SELECT SLEEP%'") == "1"

@@ -36,7 +36,8 @@ func startStack(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := exec.Command(bin)
-	server.Env = append(os.Environ(), "DMSX_ADDR=127.0.0.1:18080", "DMSX_DATA="+t.TempDir())
+	addr := serverAddr(t)
+	server.Env = append(os.Environ(), "DMSX_ADDR="+addr, "DMSX_DATA="+t.TempDir())
 	server.Stdout, server.Stderr = os.Stdout, os.Stderr
 	if err := server.Start(); err != nil {
 		t.Fatal(err)
@@ -45,7 +46,7 @@ func startStack(t *testing.T) {
 		_ = server.Process.Kill()
 		_, _ = server.Process.Wait()
 	})
-	waitHealthy(t, "http://127.0.0.1:18080/api/health")
+	waitHealthy(t, baseURL+"/api/health")
 	sessionCookie = ""
 	signIn(t)
 }
@@ -54,7 +55,7 @@ func startStack(t *testing.T) {
 func shopConnection(t *testing.T) map[string]any {
 	t.Helper()
 	database := postJSON(t, "/api/databases", map[string]any{
-		"name": "shop", "engine": "mysql", "host": "127.0.0.1", "port": 13306,
+		"name": "shop", "engine": "mysql", "host": "127.0.0.1", "port": e2eMySQLPort(),
 		"username": "root", "password": "dmsx-e2e", "database": "shop", "version": "8.4",
 	})
 	postOK(t, "/api/databases/"+database["id"].(string)+"/test", nil)
@@ -694,8 +695,8 @@ func replicaServerIDs(t *testing.T) map[string]bool {
 // with more than one line.
 func mysqlText(t *testing.T, query string) string {
 	t.Helper()
-	cmd := exec.Command("docker", "compose", "-f", "docker-compose.yml", "-p", "dmsx-e2e", "exec", "-T", "mysql",
-		"mysql", "-uroot", "-pdmsx-e2e", "-N", "-B", "-e", query)
+	cmd := exec.Command("docker", e2eCompose("exec", "-T", "mysql",
+		"mysql", "-uroot", "-pdmsx-e2e", "-N", "-B", "-e", query)...)
 	var errOutput strings.Builder
 	cmd.Stderr = &errOutput
 	out, err := cmd.Output()

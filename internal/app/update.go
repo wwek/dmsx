@@ -156,19 +156,39 @@ func (a *App) validateConfig(ctx context.Context, in *BackupConfig) error {
 		}
 	}
 	if in.Method == "physical" {
-		if db.Engine != engine.PostgreSQL {
-			return fmt.Errorf("physical backup is for PostgreSQL")
+		if db.Engine != engine.PostgreSQL && db.Engine != engine.MySQL {
+			return fmt.Errorf("physical backup runs for PostgreSQL and MySQL; MariaDB and MongoDB use a logical dump")
 		}
 		if len(in.Databases) > 1 {
-			return fmt.Errorf("a physical base backup covers the whole instance; name one database or none")
+			return fmt.Errorf("a physical backup covers the whole instance; name one database or none")
 		}
-		switch in.PhysicalMode {
-		case "", "full", "full_incr":
-		default:
-			return fmt.Errorf("physicalMode must be full or full_incr")
-		}
-		if in.PhysicalMode == "" {
+		if db.Engine == engine.MySQL {
+			// xtrabackup has no incremental stream that dmsx could prepare
+			// without the parent's files on the database host.
+			if in.PhysicalMode == "full_incr" {
+				return fmt.Errorf("a MySQL physical backup is full only; xtrabackup increments need the parent's files on the database host")
+			}
 			in.PhysicalMode = "full"
+			in.PhysicalCodec = ""
+			// WAL archiving is pg_receivewal. A MySQL plan keeps no binlog
+			// copy, so the switch is cleared rather than silently ignored.
+			in.WalEnabled = false
+			// xtrabackup is optional. A plan whose host cannot run it is
+			// refused here, where the operator can see the reason, instead of
+			// at the first scheduled run. An unreachable host is not a
+			// verdict, so only a completed probe stops the save.
+			if probe, probeErr := a.physicalTools(ctx, db); probeErr == nil && !probe.Available {
+				return fmt.Errorf("physical backup is not available for this connection: %s", probe.Reason)
+			}
+		} else {
+			switch in.PhysicalMode {
+			case "", "full", "full_incr":
+			default:
+				return fmt.Errorf("physicalMode must be full or full_incr")
+			}
+			if in.PhysicalMode == "" {
+				in.PhysicalMode = "full"
+			}
 		}
 	} else if in.Method == "logical" {
 		in.PhysicalMode = ""

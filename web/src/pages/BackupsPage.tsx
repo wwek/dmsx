@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 import { api, downloadAuth, openTextAuth } from '../api'
-import type { BackupConfig, BackupRun, Database, RestoreRun, Storage, WalSegment } from '../api'
+import type { BackupConfig, BackupRun, Database, PhysicalTool, RestoreRun, Storage, WalSegment } from '../api'
 import { useI18n } from '../i18n'
 import { act, csv, formatBytes } from '../lib/format'
 
@@ -51,7 +51,7 @@ export function BackupsPage({
     (r) =>
       r.status === 'success' &&
       !!r.codec &&
-      ['mysql-sql', 'mariadb-sql', 'pg-custom', 'mongo-archive'].includes(r.codec),
+      ['mysql-sql', 'mariadb-sql', 'pg-custom', 'mongo-archive', 'mysql-xbstream'].includes(r.codec),
   )
   const restoreRun = logicalRestores.find((row) => row.id === restoreRunId) || null
   useEffect(() => {
@@ -76,9 +76,33 @@ export function BackupsPage({
     // logicalRestores is derived from runs each render; key on run ids.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [runs, restoreCodec])
-  const canPhysical = database.engine === 'postgresql'
+  const physicalEngine = database.engine === 'postgresql' || database.engine === 'mysql'
+  const postgresPhysical = database.engine === 'postgresql'
+  // The tool a physical backup needs is optional. Ask the host first, so the
+  // mode is offered only where it can actually run and the reason is on screen
+  // when it cannot.
+  const [physical, setPhysical] = useState<PhysicalTool | null>(null)
+  useEffect(() => {
+    if (!physicalEngine) {
+      setPhysical({ engine: database.engine, available: false, reason: t.backups.physicalPgOnly })
+      return
+    }
+    let live = true
+    api<PhysicalTool>(`/api/databases/${database.id}/physical-tools`)
+      .then((row) => {
+        if (live) setPhysical(row)
+      })
+      .catch((err: unknown) => {
+        if (live) setPhysical({ engine: database.engine, available: false, reason: String(err) })
+      })
+    return () => {
+      live = false
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [database.id, database.engine])
+  const canPhysical = physicalEngine && physical?.available === true
   const showPitr =
-    canPhysical &&
+    postgresPhysical &&
     (configs.some((c) => c.method === 'physical') || walSegments.length > 0)
   useEffect(() => {
     setMethod(edit?.method || 'logical')
@@ -208,8 +232,13 @@ export function BackupsPage({
             </option>
           </select>
         </label>
-        {!canPhysical ? <p className="muted">{t.backups.physicalPgOnly}</p> : null}
-        {method === 'physical' && canPhysical ? (
+        {!canPhysical ? (
+          <p className="muted">
+            {physicalEngine && physical ? t.backups.physicalUnavailable : t.backups.physicalPgOnly}
+            {physical?.reason ? ` ${physical.reason}` : ''}
+          </p>
+        ) : null}
+        {method === 'physical' && postgresPhysical ? (
           <>
             <label>
               {t.backups.physicalMode}
@@ -629,6 +658,19 @@ export function BackupsPage({
                   ssl: (form.elements.namedItem('ssl') as HTMLInputElement | null)?.checked === true,
                   parallel: restoreCodec === 'pg-custom' ? Number(data.parallel || 0) : 0,
                   verify: (form.elements.namedItem('verify') as HTMLInputElement | null)?.checked === true,
+                  // A MySQL physical backup restores into a data directory on
+                  // the host that holds it, not into a database name.
+                  dataDir: restoreCodec === 'mysql-xbstream' ? data.dataDir : '',
+                  ssh:
+                    restoreCodec === 'mysql-xbstream' && data.sshHost
+                      ? {
+                          host: data.sshHost,
+                          port: Number(data.sshPort || 22),
+                          user: data.sshUser,
+                          password: data.sshPassword,
+                          key: data.sshKey,
+                        }
+                      : null,
                 }),
               })
               await refresh()
@@ -661,10 +703,12 @@ export function BackupsPage({
             {t.common.host}
             <input name="host" required defaultValue="127.0.0.1" />
           </label>
-          <label>
-            {t.common.port}
-            <input name="port" type="number" required defaultValue={3306} />
-          </label>
+          {restoreCodec === 'mysql-xbstream' ? null : (
+            <label>
+              {t.common.port}
+              <input name="port" type="number" required defaultValue={3306} />
+            </label>
+          )}
           <label>
             {t.common.user}
             <input name="username" required />
@@ -673,10 +717,44 @@ export function BackupsPage({
             {t.gate.password}
             <input name="password" type="password" />
           </label>
-          <label>
-            {t.backups.dbName}
-            <input name="database" required />
-          </label>
+          {restoreCodec === 'mysql-xbstream' ? (
+            <>
+              <p className="muted">{t.backups.physicalRestoreHint}</p>
+              <label>
+                {t.backups.physicalDataDir}
+                <input name="dataDir" required placeholder="/restore/qa" />
+              </label>
+              <label>
+                {t.backups.physicalRestorePort}
+                <input name="port" type="number" required defaultValue={3307} />
+              </label>
+              <label>
+                {t.backups.restoreSSH}
+                <input name="sshHost" placeholder="127.0.0.1" />
+              </label>
+              <label>
+                {t.common.port}
+                <input name="sshPort" type="number" defaultValue={22} />
+              </label>
+              <label>
+                {t.common.user}
+                <input name="sshUser" placeholder="root" />
+              </label>
+              <label>
+                {t.gate.password}
+                <input name="sshPassword" type="password" />
+              </label>
+              <label>
+                SSH key
+                <textarea name="sshKey" rows={3} />
+              </label>
+            </>
+          ) : (
+            <label>
+              {t.backups.dbName}
+              <input name="database" required />
+            </label>
+          )}
           {restoreRun && (restoreRun.objects?.length || 0) > 1 ? (
             <label>
               {t.backups.sourceDatabase}

@@ -34,6 +34,42 @@ type Source struct {
 	// ArchiveBytes is the stored size of the dump being restored. A restore
 	// that has to stage the archive checks the free space against it.
 	ArchiveBytes int64
+	// Remote runs the physical tools on the host that holds the database
+	// files. Nil means dmsx runs them itself, which is right only when dmsx
+	// runs on that host.
+	Remote Remote
+	// RemoteUser is the login Remote runs as. A restored MySQL server runs as
+	// the same user, because that user owns the files it just unpacked.
+	RemoteUser string
+	// Restore is where a MySQL physical backup is unpacked. It is not a
+	// database name: a physical backup is the whole instance.
+	Restore *PhysicalRestore
+}
+
+// PhysicalRestore is the data directory a MySQL physical backup is restored
+// into, and the port of the second server dmsx starts on that copy to read it
+// back. Port 0 unpacks and prepares the copy without starting a server.
+type PhysicalRestore struct {
+	DataDir string
+	Port    int
+}
+
+// PhysicalTarget checks the restore target before anything is written.
+func (s Source) PhysicalTarget() (PhysicalRestore, error) {
+	if s.Restore == nil || strings.TrimSpace(s.Restore.DataDir) == "" {
+		return PhysicalRestore{}, fmt.Errorf("a MySQL physical backup restores into a data directory; name the target data directory")
+	}
+	target := *s.Restore
+	target.DataDir = strings.TrimSuffix(strings.TrimSpace(target.DataDir), "/")
+	if !strings.HasPrefix(target.DataDir, "/") {
+		return PhysicalRestore{}, fmt.Errorf("the restore data directory must be an absolute path")
+	}
+	// mysqld puts its socket at this path, and a unix socket path is limited
+	// to just over a hundred bytes.
+	if len(socketPath(target.DataDir)) > 100 {
+		return PhysicalRestore{}, fmt.Errorf("the restore data directory is too long for a unix socket; use a shorter path")
+	}
+	return target, nil
 }
 
 type Format struct {
@@ -56,8 +92,14 @@ const (
 func Dump(ctx context.Context, src Source, output io.Writer) (Format, error) {
 	switch src.Engine {
 	case MySQL:
+		if src.Physical {
+			return dumpMySQLPhysical(ctx, src, output)
+		}
 		return dumpMySQL(ctx, src, output, false)
 	case MariaDB:
+		if src.Physical {
+			return Format{}, fmt.Errorf("MariaDB physical backup uses mariabackup, which dmsx does not run yet; back MariaDB up with a logical dump")
+		}
 		return dumpMySQL(ctx, src, output, true)
 	case PostgreSQL:
 		if src.Physical {
@@ -105,6 +147,16 @@ func Restore(ctx context.Context, src Source, format Format, open OpenStream) (R
 		}
 		defer body.Close()
 		return RestoreStats{Streamed: true}, restoreMongo(ctx, src, body)
+	case MySQLPhysicalFormat:
+		// Unpacking is only the first half. The copy has to be prepared and,
+		// to be read back, started; the caller runs those steps so it can
+		// check the rows through a connection of its own.
+		body, err := open()
+		if err != nil {
+			return RestoreStats{}, err
+		}
+		defer body.Close()
+		return RestoreStats{Streamed: true}, UnpackMySQLPhysical(ctx, src, body)
 	default:
 		return RestoreStats{}, fmt.Errorf("format %q is restored by downloading the stream, not by piping it back", format.Name)
 	}
@@ -186,4 +238,11 @@ func probeCompression(ctx context.Context, bin string, base []string, database s
 		return nil
 	}
 	return nil
+}
+
+// LookupTool reports whether one of the client tools is on this machine. The
+// console asks before it offers a mode whose tool is missing.
+func LookupTool(name string) error {
+	_, err := look(name)
+	return err
 }

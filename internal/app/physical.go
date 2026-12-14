@@ -22,6 +22,16 @@ import (
 
 func (a *App) preparePhysical(ctx context.Context, cfg *BackupConfig, run *BackupRun, src *engine.Source) (cleanup func(), err error) {
 	cleanup = func() {}
+	if src.Engine != engine.PostgreSQL {
+		// A MySQL physical backup is the whole instance in one xtrabackup
+		// stream. There is no chain to resolve and no manifest to hand the
+		// tool: the stream carries its own checkpoints and binlog position.
+		run.PhysicalKind = "FULL"
+		if run.RootRunID == "" {
+			run.RootRunID = run.ID
+		}
+		return cleanup, nil
+	}
 	systemID, err := engine.PostgresSystemID(ctx, *src)
 	if err != nil {
 		return cleanup, err

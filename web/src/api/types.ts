@@ -160,6 +160,8 @@ export type BackupRun = {
   objects?: RunObject[]
   runManifestKey?: string
   physicalKind?: string
+  /** logical | physical; the codec already differs, this states the mode. */
+  method?: string
   startLsn?: string
   stopLsn?: string
   timelineId?: number
@@ -335,4 +337,13 @@ export type AuditEntry = {
   at: string
   action: string
   detail?: string
+}
+
+/** What a physical backup needs on this connection's host, and why not. */
+export type PhysicalTool = {
+  engine: string
+  available: boolean
+  reason?: string
+  tool?: string
+  server?: string
 }

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -39,7 +40,8 @@ func TestMySQLBackupArchiveAndColdQuery(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := exec.Command(bin)
-	server.Env = append(os.Environ(), "DMSX_ADDR=127.0.0.1:18080", "DMSX_DATA="+data)
+	addr := serverAddr(t)
+	server.Env = append(os.Environ(), "DMSX_ADDR="+addr, "DMSX_DATA="+data)
 	server.Stdout, server.Stderr = os.Stdout, os.Stderr
 	if err := server.Start(); err != nil {
 		t.Fatal(err)
@@ -48,11 +50,11 @@ func TestMySQLBackupArchiveAndColdQuery(t *testing.T) {
 		_ = server.Process.Kill()
 		_, _ = server.Process.Wait()
 	})
-	waitHealthy(t, "http://127.0.0.1:18080/api/health")
+	waitHealthy(t, baseURL+"/api/health")
 	signIn(t)
 
 	database := postJSON(t, "/api/databases", map[string]any{
-		"name": "shop", "engine": "mysql", "host": "127.0.0.1", "port": 13306,
+		"name": "shop", "engine": "mysql", "host": "127.0.0.1", "port": e2eMySQLPort(),
 		"username": "root", "password": "dmsx-e2e", "database": "shop", "version": "8.4",
 	})
 	storage := postJSON(t, "/api/storages", map[string]any{
@@ -198,7 +200,8 @@ func TestMySQLOnlineDDL(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := exec.Command(bin)
-	server.Env = append(os.Environ(), "DMSX_ADDR=127.0.0.1:18080", "DMSX_DATA="+data)
+	addr := serverAddr(t)
+	server.Env = append(os.Environ(), "DMSX_ADDR="+addr, "DMSX_DATA="+data)
 	server.Stdout, server.Stderr = os.Stdout, os.Stderr
 	if err := server.Start(); err != nil {
 		t.Fatal(err)
@@ -207,12 +210,12 @@ func TestMySQLOnlineDDL(t *testing.T) {
 		_ = server.Process.Kill()
 		_, _ = server.Process.Wait()
 	})
-	waitHealthy(t, "http://127.0.0.1:18080/api/health")
+	waitHealthy(t, baseURL+"/api/health")
 	sessionCookie = ""
 	signIn(t)
 
 	database := postJSON(t, "/api/databases", map[string]any{
-		"name": "shop", "engine": "mysql", "host": "127.0.0.1", "port": 13306,
+		"name": "shop", "engine": "mysql", "host": "127.0.0.1", "port": e2eMySQLPort(),
 		"username": "root", "password": "dmsx-e2e", "database": "shop", "version": "8.4",
 	})
 	postOK(t, "/api/databases/"+database["id"].(string)+"/test", nil)
@@ -260,7 +263,8 @@ func TestMySQLOnlineDDLCutoverOnLargeTable(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := exec.Command(bin)
-	server.Env = append(os.Environ(), "DMSX_ADDR=127.0.0.1:18080", "DMSX_DATA="+data)
+	addr := serverAddr(t)
+	server.Env = append(os.Environ(), "DMSX_ADDR="+addr, "DMSX_DATA="+data)
 	server.Stdout, server.Stderr = os.Stdout, os.Stderr
 	if err := server.Start(); err != nil {
 		t.Fatal(err)
@@ -269,12 +273,12 @@ func TestMySQLOnlineDDLCutoverOnLargeTable(t *testing.T) {
 		_ = server.Process.Kill()
 		_, _ = server.Process.Wait()
 	})
-	waitHealthy(t, "http://127.0.0.1:18080/api/health")
+	waitHealthy(t, baseURL+"/api/health")
 	sessionCookie = ""
 	signIn(t)
 
 	database := postJSON(t, "/api/databases", map[string]any{
-		"name": "shop", "engine": "mysql", "host": "127.0.0.1", "port": 13306,
+		"name": "shop", "engine": "mysql", "host": "127.0.0.1", "port": e2eMySQLPort(),
 		"username": "root", "password": "dmsx-e2e", "database": "shop", "version": "8.4",
 	})
 	postOK(t, "/api/databases/"+database["id"].(string)+"/test", nil)
@@ -367,7 +371,8 @@ func TestMySQLBackupRestoreRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := exec.Command(bin)
-	server.Env = append(os.Environ(), "DMSX_ADDR=127.0.0.1:18080", "DMSX_DATA="+data)
+	addr := serverAddr(t)
+	server.Env = append(os.Environ(), "DMSX_ADDR="+addr, "DMSX_DATA="+data)
 	server.Stdout, server.Stderr = os.Stdout, os.Stderr
 	if err := server.Start(); err != nil {
 		t.Fatal(err)
@@ -376,12 +381,12 @@ func TestMySQLBackupRestoreRoundTrip(t *testing.T) {
 		_ = server.Process.Kill()
 		_, _ = server.Process.Wait()
 	})
-	waitHealthy(t, "http://127.0.0.1:18080/api/health")
+	waitHealthy(t, baseURL+"/api/health")
 	sessionCookie = ""
 	signIn(t)
 
 	database := postJSON(t, "/api/databases", map[string]any{
-		"name": "shop", "engine": "mysql", "host": "127.0.0.1", "port": 13306,
+		"name": "shop", "engine": "mysql", "host": "127.0.0.1", "port": e2eMySQLPort(),
 		"username": "root", "password": "dmsx-e2e", "database": "shop", "version": "8.4",
 	})
 	storage := postJSON(t, "/api/storages", map[string]any{
@@ -438,7 +443,7 @@ func TestMySQLBackupRestoreRoundTrip(t *testing.T) {
 
 	mysqlExec(t, "CREATE DATABASE shop_restored")
 	restore := postJSON(t, "/api/backups/runs/"+finished["id"].(string)+"/restore", map[string]any{
-		"host": "127.0.0.1", "port": 13306, "username": "root", "password": "dmsx-e2e",
+		"host": "127.0.0.1", "port": e2eMySQLPort(), "username": "root", "password": "dmsx-e2e",
 		"database": "shop_restored", "verify": true,
 	})
 	restored := waitRestore(t, restore["id"].(string))
@@ -477,7 +482,7 @@ func TestMySQLBackupRestoreRoundTrip(t *testing.T) {
 	}
 	mysqlExec(t, "CREATE DATABASE shop_limited")
 	limitedRestore := postJSON(t, "/api/backups/runs/"+limitedFinished["id"].(string)+"/restore", map[string]any{
-		"host": "127.0.0.1", "port": 13306, "username": "root", "password": "dmsx-e2e",
+		"host": "127.0.0.1", "port": e2eMySQLPort(), "username": "root", "password": "dmsx-e2e",
 		"database": "shop_limited", "verify": true,
 	})
 	limitedRestored := waitRestore(t, limitedRestore["id"].(string))
@@ -514,7 +519,8 @@ func TestMySQLArchiveToS3AndColdQuery(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := exec.Command(bin)
-	server.Env = append(os.Environ(), "DMSX_ADDR=127.0.0.1:18080", "DMSX_DATA="+data)
+	addr := serverAddr(t)
+	server.Env = append(os.Environ(), "DMSX_ADDR="+addr, "DMSX_DATA="+data)
 	server.Stdout, server.Stderr = os.Stdout, os.Stderr
 	if err := server.Start(); err != nil {
 		t.Fatal(err)
@@ -523,13 +529,13 @@ func TestMySQLArchiveToS3AndColdQuery(t *testing.T) {
 		_ = server.Process.Kill()
 		_, _ = server.Process.Wait()
 	})
-	waitHealthy(t, "http://127.0.0.1:18080/api/health")
+	waitHealthy(t, baseURL+"/api/health")
 	sessionCookie = ""
 	signIn(t)
 
 	bucket := newS3Server(t)
 	database := postJSON(t, "/api/databases", map[string]any{
-		"name": "shop", "engine": "mysql", "host": "127.0.0.1", "port": 13306,
+		"name": "shop", "engine": "mysql", "host": "127.0.0.1", "port": e2eMySQLPort(),
 		"username": "root", "password": "dmsx-e2e", "database": "shop", "version": "8.4",
 	})
 	storage := postJSON(t, "/api/storages", map[string]any{
@@ -613,7 +619,8 @@ func TestMySQLArchiveToQiniuAndColdQuery(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := exec.Command(bin)
-	server.Env = append(os.Environ(), "DMSX_ADDR=127.0.0.1:18080", "DMSX_DATA="+data)
+	addr := serverAddr(t)
+	server.Env = append(os.Environ(), "DMSX_ADDR="+addr, "DMSX_DATA="+data)
 	server.Stdout, server.Stderr = os.Stdout, os.Stderr
 	if err := server.Start(); err != nil {
 		t.Fatal(err)
@@ -622,13 +629,13 @@ func TestMySQLArchiveToQiniuAndColdQuery(t *testing.T) {
 		_ = server.Process.Kill()
 		_, _ = server.Process.Wait()
 	})
-	waitHealthy(t, "http://127.0.0.1:18080/api/health")
+	waitHealthy(t, baseURL+"/api/health")
 	sessionCookie = ""
 	signIn(t)
 
 	bucket := newS3Server(t)
 	database := postJSON(t, "/api/databases", map[string]any{
-		"name": "shop", "engine": "mysql", "host": "127.0.0.1", "port": 13306,
+		"name": "shop", "engine": "mysql", "host": "127.0.0.1", "port": e2eMySQLPort(),
 		"username": "root", "password": "dmsx-e2e", "database": "shop", "version": "8.4",
 	})
 	storage := postJSON(t, "/api/storages", map[string]any{
@@ -721,8 +728,8 @@ func mysqlScalar(t *testing.T, query string) string {
 	t.Helper()
 	var errOutput bytes.Buffer
 	for attempt := 0; attempt < 3; attempt++ {
-		cmd := exec.Command("docker", "compose", "-f", "docker-compose.yml", "-p", "dmsx-e2e", "exec", "-T", "mysql",
-			"mysql", "-uroot", "-pdmsx-e2e", "-N", "-e", query)
+		cmd := exec.Command("docker", e2eCompose("exec", "-T", "mysql",
+			"mysql", "-uroot", "-pdmsx-e2e", "-N", "-e", query)...)
 		errOutput.Reset()
 		cmd.Stderr = &errOutput
 		out, err := cmd.Output()
@@ -750,15 +757,49 @@ func lastLine(out []byte) string {
 
 func mysqlExec(t *testing.T, query string) {
 	t.Helper()
-	cmd := exec.Command("docker", "compose", "-f", "docker-compose.yml", "-p", "dmsx-e2e", "exec", "-T", "mysql",
-		"mysql", "-uroot", "-pdmsx-e2e", "shop", "-e", query)
+	cmd := exec.Command("docker", e2eCompose("exec", "-T", "mysql",
+		"mysql", "-uroot", "-pdmsx-e2e", "shop", "-e", query)...)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("mysql: %v\n%s", err, out)
 	}
 }
 
+// A second run of the suite must not tear down the first one's containers, so
+// the compose project, the published MySQL port and an optional overlay all
+// come from the environment. The shared compose file is left as it is.
+func e2eProject() string {
+	if name := os.Getenv("DMSX_E2E_PROJECT"); name != "" {
+		return name
+	}
+	return "dmsx-e2e"
+}
+
+// e2eMySQLPort is the host port the MySQL container publishes.
+func e2eMySQLPort() int {
+	if text := os.Getenv("DMSX_E2E_MYSQL_PORT"); text != "" {
+		if port, err := strconv.Atoi(text); err == nil && port > 0 {
+			return port
+		}
+	}
+	return 13306
+}
+
+// e2eComposeArgs is every argument up to the compose subcommand: the shared
+// file, an overlay when a parallel run points at one, and the project name.
+func e2eComposeArgs() []string {
+	args := []string{"compose", "-f", "docker-compose.yml"}
+	if overlay := os.Getenv("DMSX_E2E_COMPOSE_OVERLAY"); overlay != "" {
+		args = append(args, "-f", overlay)
+	}
+	return append(args, "-p", e2eProject())
+}
+
+func e2eCompose(args ...string) []string {
+	return append(e2eComposeArgs(), args...)
+}
+
 func compose(args ...string) error {
-	cmd := exec.Command("docker", append([]string{"compose", "-f", "docker-compose.yml", "-p", "dmsx-e2e"}, args...)...)
+	cmd := exec.Command("docker", e2eCompose(args...)...)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	return cmd.Run()
 }
@@ -819,6 +860,20 @@ func mysqlCount(t *testing.T) string {
 }
 
 var sessionCookie string
+
+// baseURL is where the helper calls send their requests. Tests share the
+// default; one that starts its own server on another port, because a second
+// run of the suite may already hold 18080, sets it before it signs in.
+var baseURL = "http://127.0.0.1:18080"
+
+// serverAddr asks the kernel for a free port and points the helpers at it, so
+// two runs of the suite on one machine do not fight over 18080.
+func serverAddr(t *testing.T) string {
+	t.Helper()
+	addr := fmt.Sprintf("127.0.0.1:%d", freePort(t))
+	baseURL = "http://" + addr
+	return addr
+}
 
 func signIn(t *testing.T) {
 	t.Helper()
@@ -885,7 +940,7 @@ func postStatusBody(t *testing.T, path string, body any) responseBody {
 		}
 		reader = bytes.NewReader(payload)
 	}
-	request, err := http.NewRequest(http.MethodPost, "http://127.0.0.1:18080"+path, reader)
+	request, err := http.NewRequest(http.MethodPost, baseURL+path, reader)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -919,7 +974,7 @@ func sessionValue(response *http.Response) string {
 
 func get(t *testing.T, path string) []byte {
 	t.Helper()
-	request, err := http.NewRequest(http.MethodGet, "http://127.0.0.1:18080"+path, nil)
+	request, err := http.NewRequest(http.MethodGet, baseURL+path, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

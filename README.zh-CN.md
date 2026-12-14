@@ -26,6 +26,10 @@ dmsx 会导出、删除和替换你指定数据库里的数据。归档默认只
 
 一次多库运行产出**每库一个对象 + 一个 `manifest.json`**：每个对象可以单独下载、单独恢复到另一个库名；`manifest.json` 记下每个库的对象键、字节数、SHA-256，以及这次导出前后读到的 binlog 位点（或 GTID；PostgreSQL 记 WAL LSN）。多库运行**不是跨库一致快照**：每个库各自一份快照，需要跨库一致请用单库计划。
 
+MySQL 还有第二种方式。**物理备份**在数据库所在主机上跑 Percona XtraBackup，把它 `--stream=xbstream` 的输出直接存下来：大实例按页拷贝，不用当 SQL 再读一遍。这个对象是 `mysql-xbstream`，走同一条管道压缩、可选加密。运行记录写 `method: physical`，codec 说明流里装的是什么，所以同一连接上的逻辑备份和物理备份分得开。工具必须跑在数据文件所在的主机上，所以它走连接的 SSH 设置；那台主机要装和服务器同系列的 XtraBackup，dmsx 开跑前会比对版本，不一致直接拒绝。这个方式是**可选的**，所以 dmsx 先看那台主机能不能跑：控制台打开页面时读 `GET /api/databases/:id/physical-tools`，把这种备份标成不可用并写出原因（没装 XtraBackup，或装的不是同一系列），而不是让你提交一个注定失败的任务；保存物理计划时同样会拒绝并给出原因。流式备份本身没有 prepare，所以恢复时 dmsx 会执行 `xbstream -x` 和 `xtrabackup --prepare`。这个 SSH 账号要能读数据目录、也能写恢复出来的副本，所以得是 root 或 `mysql` 用户；dmsx 不替你 sudo。
+
+物理备份是整个实例，所以恢复时填的是**数据目录**，不是库名。dmsx 在那台主机上解包并 prepare 这个目录；再给一个端口，就会在副本上临时起第二个实例（只绑回环），把每张表的 `COUNT(*)` 和 `CHECKSUM TABLE` 读回来写进恢复报告，然后把这个实例关掉。副本留在磁盘上。XtraBackup 的增量备份没有实现：prepare 增量链需要父备份的文件留在数据库主机上。
+
 备份过程中，运行 dmsx 的机器上不会再存一份完整文件。
 
 ### 文件备份
@@ -92,7 +96,7 @@ docker run -d --name dmsx \
 
 | 项目 | 范围 |
 | --- | --- |
-| 数据库 | MySQL、MariaDB、PostgreSQL（逻辑备份与物理备份）、MongoDB |
+| 数据库 | MySQL（逻辑备份与物理备份）、MariaDB、PostgreSQL（逻辑备份与物理备份）、MongoDB |
 | 文件 | 备份的是运行 dmsx 这台机器上的目录；需要 restic 0.17 或更新，打包发行版自带 |
 | 存储 | S3、七牛、本地目录、SFTP、FTP、Azure Blob、Google Drive、SMB、rclone |
 | 可以做的事 | 定时备份、多库勾选、保留清理、按库恢复、单表归档（暂存/清单/清除）、归档回灌、历史查询、大表 DDL |
@@ -113,7 +117,7 @@ docker run -d --name dmsx \
 
 PostgreSQL 逻辑恢复不再把整份 dump 落盘：先从存储把对象读一遍 `pg_restore -l`，用它生成「去掉扩展和 user mapping」的对象清单，再用 `-L` 加载，归档本身从标准输入读。只有 `-j` 需要可随机读的归档，这时才暂存到 `DMSX_DATA/.staging`（先检查剩余空间），加载结束即删。
 
-S3 和七牛同一时刻只传一块 16 MiB，满 1000 块就换下一个对象，最后写 manifest。PostgreSQL 物理备份是 `pg_basebackup --pgdata=- --format=tar`，可选重建 `backup_manifest` 侧车以支持 PG 17+ 增量链，也可开启 `pg_receivewal` 上传 WAL 段。密码写在权限 `0600` 的客户端配置里，不放进进程参数。SSH 只做本地端口转发。从未跑过的计划会立刻视为到期。
+S3 和七牛同一时刻只传一块 16 MiB，满 1000 块就换下一个对象，最后写 manifest。PostgreSQL 物理备份是 `pg_basebackup --pgdata=- --format=tar`，可选重建 `backup_manifest` 侧车以支持 PG 17+ 增量链，也可开启 `pg_receivewal` 上传 WAL 段。MySQL 物理备份是 `xtrabackup --backup --stream=xbstream`，经 SSH 在数据库主机上执行；登录信息从这条命令的标准输入写进脚本自建的 `0700` 目录、退出即删，不进进程参数。其余场景 SSH 只做本地端口转发。从未跑过的计划会立刻视为到期。
 
 ### 文件快照
 
@@ -168,7 +172,7 @@ TMPDIR=$PWD/.local/tmp go test -tags e2e ./e2e
 
 推送和 pull request 会跑这两条。
 
-需要 Go 1.26。e2e 用 `e2e/docker-compose.yml` 拉起 MySQL 8.4 和 PostgreSQL 16，再做逻辑备份、三段式归档（暂存 → 清单 → 清除）、进程被杀后续做、回灌与历史查询，以及文件快照和 PostgreSQL 恢复。文件备份与 PostgreSQL 用例还需要 `restic` 和 PostgreSQL 客户端工具（`DMSX_PG_BIN` 指向放这些工具的目录），缺了会跳过。测试创建的所有文件都在 `e2e/.local` 下，该目录不进版本库。
+需要 Go 1.26。e2e 用 `e2e/docker-compose.yml` 拉起 MySQL 8.4 和 PostgreSQL 16，再做逻辑备份、三段式归档（暂存 → 清单 → 清除）、进程被杀后续做、回灌与历史查询，以及文件快照和 PostgreSQL 恢复。文件备份与 PostgreSQL 用例还需要 `restic` 和 PostgreSQL 客户端工具（`DMSX_PG_BIN` 指向放这些工具的目录），缺了会跳过。`e2e/mysql_physical_test.go` 另外用 `e2e/docker-compose.physical.yml` 拉起一台带 XtraBackup 8.4 与 sshd 的 MySQL 8.4：整实例物理备份 → 把流恢复到另一个数据目录 → 在副本上起实例 → 逐表比对行数与校验和，再用同一连接做逻辑备份并恢复到另一个库名。测试创建的所有文件都在 `e2e/.local` 下，该目录不进版本库，不落到系统盘。
 
 ## 致谢
 

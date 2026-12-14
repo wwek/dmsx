@@ -47,12 +47,13 @@ func TestMySQLMultiDatabaseScope(t *testing.T) {
 	}
 	start := func() *exec.Cmd {
 		server := exec.Command(bin)
-		server.Env = append(os.Environ(), "DMSX_ADDR=127.0.0.1:18080", "DMSX_DATA="+data)
+		addr := serverAddr(t)
+		server.Env = append(os.Environ(), "DMSX_ADDR="+addr, "DMSX_DATA="+data)
 		server.Stdout, server.Stderr = os.Stdout, os.Stderr
 		if err := server.Start(); err != nil {
 			t.Fatal(err)
 		}
-		waitHealthy(t, "http://127.0.0.1:18080/api/health")
+		waitHealthy(t, baseURL+"/api/health")
 		return server
 	}
 	server := start()
@@ -80,7 +81,7 @@ func TestMySQLMultiDatabaseScope(t *testing.T) {
 	// The connection is written the way a pre-scope client wrote one: a single
 	// database and no scope. dmsx has to read it as a scope of one.
 	database := postJSON(t, "/api/databases", map[string]any{
-		"name": "shop", "engine": "mysql", "host": "127.0.0.1", "port": 13306,
+		"name": "shop", "engine": "mysql", "host": "127.0.0.1", "port": e2eMySQLPort(),
 		"username": "root", "password": "dmsx-e2e", "database": "shop", "version": "8.4",
 	})
 	databaseID := database["id"].(string)
@@ -120,7 +121,7 @@ func TestMySQLMultiDatabaseScope(t *testing.T) {
 
 	// The scope is now the three databases the multi-database run will cover.
 	putJSON(t, "/api/databases/"+databaseID, map[string]any{
-		"name": "shop", "engine": "mysql", "host": "127.0.0.1", "port": 13306,
+		"name": "shop", "engine": "mysql", "host": "127.0.0.1", "port": e2eMySQLPort(),
 		"username": "root", "password": "", "database": "shop", "version": "8.4",
 		"scope": map[string]any{"databases": []string{"shop", "crm", "billing", "reports"}},
 	})
@@ -207,7 +208,7 @@ func TestMySQLMultiDatabaseScope(t *testing.T) {
 	// not created.
 	mysqlExec(t, "CREATE DATABASE IF NOT EXISTS billing_restored")
 	restore := postJSON(t, "/api/backups/runs/"+multiRun["id"].(string)+"/restore", map[string]any{
-		"host": "127.0.0.1", "port": 13306, "username": "root", "password": "dmsx-e2e",
+		"host": "127.0.0.1", "port": e2eMySQLPort(), "username": "root", "password": "dmsx-e2e",
 		"database": "billing_restored", "sourceDatabase": "billing", "verify": true,
 	})
 	restored := waitRestore(t, restore["id"].(string))
@@ -233,7 +234,7 @@ func TestMySQLMultiDatabaseScope(t *testing.T) {
 		mysqlScalar(t, "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='billing_restored'"))
 	// A run with several databases does not restore without being asked which.
 	if code := postStatus(t, "/api/backups/runs/"+multiRun["id"].(string)+"/restore", map[string]any{
-		"host": "127.0.0.1", "port": 13306, "username": "root", "password": "dmsx-e2e",
+		"host": "127.0.0.1", "port": e2eMySQLPort(), "username": "root", "password": "dmsx-e2e",
 		"database": "billing_restored_2",
 	}); code < 400 {
 		t.Fatalf("a restore with no source database returned %d", code)
@@ -244,7 +245,7 @@ func TestMySQLMultiDatabaseScope(t *testing.T) {
 		GRANT SELECT, SHOW VIEW, LOCK TABLES, TRIGGER, EVENT ON crm.* TO 'dmsx_limited'@'%';
 		GRANT SELECT, SHOW VIEW, LOCK TABLES, TRIGGER, EVENT ON reports.* TO 'dmsx_limited'@'%'`)
 	limited := postJSON(t, "/api/databases", map[string]any{
-		"name": "limited", "engine": "mysql", "host": "127.0.0.1", "port": 13306,
+		"name": "limited", "engine": "mysql", "host": "127.0.0.1", "port": e2eMySQLPort(),
 		"username": "dmsx_limited", "password": "limited-pass", "database": "crm", "version": "8.4",
 	})
 	limitedFound := postJSON(t, "/api/databases/"+limited["id"].(string)+"/discover", nil)
@@ -341,7 +342,7 @@ func TestMySQLMultiDatabaseScope(t *testing.T) {
 	}
 	mysqlExec(t, "CREATE DATABASE IF NOT EXISTS shop_restored_legacy")
 	legacyRestore := waitRestore(t, postJSON(t, "/api/backups/runs/"+againRun["id"].(string)+"/restore", map[string]any{
-		"host": "127.0.0.1", "port": 13306, "username": "root", "password": "dmsx-e2e",
+		"host": "127.0.0.1", "port": e2eMySQLPort(), "username": "root", "password": "dmsx-e2e",
 		"database": "shop_restored_legacy", "verify": true,
 	})["id"].(string))
 	if legacyRestore["status"] != "success" {
@@ -360,7 +361,7 @@ func TestMySQLMultiDatabaseScope(t *testing.T) {
 
 	// A system database cannot be put into a connection or a plan over the API.
 	if code := postStatus(t, "/api/databases", map[string]any{
-		"name": "bad", "engine": "mysql", "host": "127.0.0.1", "port": 13306,
+		"name": "bad", "engine": "mysql", "host": "127.0.0.1", "port": e2eMySQLPort(),
 		"username": "root", "password": "dmsx-e2e", "database": "shop",
 		"scope": map[string]any{"databases": []string{"shop", "mysql"}},
 	}); code < 400 {
@@ -374,7 +375,7 @@ func putJSON(t *testing.T, path string, body any) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	request, err := http.NewRequest(http.MethodPut, "http://127.0.0.1:18080"+path, bytes.NewReader(payload))
+	request, err := http.NewRequest(http.MethodPut, baseURL+path, bytes.NewReader(payload))
 	if err != nil {
 		t.Fatal(err)
 	}

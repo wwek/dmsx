@@ -189,6 +189,7 @@ export type Messages = {
     methodLogical: string
     methodPhysical: string
     physicalPgOnly: string
+    physicalUnavailable: string
     physicalMode: string
     physicalModeFull: string
     physicalModeIncr: string
@@ -202,6 +203,11 @@ export type Messages = {
     dayOfMonth: string
     retentionWindow: string
     restoreLogicalOnly: string
+    physicalDataDir: string
+    physicalRestorePort: string
+    physicalRestoreHint: string
+    restoreSSH: string
+    instanceWide: string
     restoreSsl: string
     runsEmpty: string
     encryptedTag: string

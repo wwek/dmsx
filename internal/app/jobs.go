@@ -118,6 +118,7 @@ func (a *App) startBackup(ctx context.Context, configID string, forceFull bool) 
 		ConfigID:   cfg.ID,
 		DatabaseID: cfg.DatabaseID,
 		StorageID:  cfg.StorageID,
+		Method:     cfg.Method,
 		Status:     "queued",
 		Encrypted:  cfg.Encrypted,
 		ForceFull:  forceFull && cfg.Method == "physical",
@@ -264,8 +265,8 @@ func (a *App) backupOnce(ctx context.Context, cfg *BackupConfig, run *BackupRun)
 		return err
 	}
 	defer release()
-	if cfg.Method == "physical" && src.Engine != engine.PostgreSQL {
-		return fmt.Errorf("physical backup is the PostgreSQL base-backup stream")
+	if cfg.Method == "physical" && src.Engine != engine.PostgreSQL && src.Engine != engine.MySQL {
+		return fmt.Errorf("physical backup runs for PostgreSQL and MySQL only")
 	}
 	src.PhysicalCodec = cfg.PhysicalCodec
 	src.ExcludeTables = cfg.ExcludeTables
@@ -419,6 +420,9 @@ func buildRunManifest(cfg BackupConfig, db Database, run BackupRun) RunManifest 
 func engineExtension(src engine.Source) string {
 	switch src.Engine {
 	case engine.MySQL, engine.MariaDB:
+		if src.Physical {
+			return ".xbstream"
+		}
 		return ".sql.zst"
 	case engine.MongoDB:
 		return ".archive.gz"
@@ -582,7 +586,7 @@ func (a *App) openRunObject(ctx context.Context, id, database string) (io.ReadCl
 	if err != nil {
 		return nil, "", err
 	}
-	format := engine.Format{Name: codec, CompressInPipeline: codec == "mysql-sql" || codec == "mariadb-sql"}
+	format := engine.Format{Name: codec, CompressInPipeline: backup.Compressed(codec)}
 	plain, err := backup.OpenStored(a.master, format, run.Encrypted, body)
 	if err != nil {
 		body.Close()
@@ -975,7 +979,17 @@ func (a *App) StartRestore(ctx context.Context, backupID string, target RestoreT
 	if err != nil {
 		return RestoreRun{}, err
 	}
-	if target.Host == "" || target.Port == 0 || target.Username == "" || target.Database == "" {
+	if run.Codec == engine.MySQLPhysicalFormat {
+		if strings.TrimSpace(target.DataDir) == "" {
+			return RestoreRun{}, fmt.Errorf("a MySQL physical backup is the whole instance; give the restore a target data directory")
+		}
+		if target.SSH != nil && target.SSH.Host != "" && target.SSH.User == "" {
+			return RestoreRun{}, fmt.Errorf("the restore host needs an SSH user")
+		}
+		if target.Username == "" {
+			return RestoreRun{}, fmt.Errorf("the check reads the restored copy, so it needs a MySQL login that exists in that copy")
+		}
+	} else if target.Host == "" || target.Port == 0 || target.Username == "" || target.Database == "" {
 		return RestoreRun{}, fmt.Errorf("restore target needs host, port, username and database")
 	}
 	source, err := restoreSource(run, target.SourceDatabase)
@@ -984,6 +998,11 @@ func (a *App) StartRestore(ctx context.Context, backupID string, target RestoreT
 	}
 	if source != "" && source == target.Database {
 		return RestoreRun{}, fmt.Errorf("restore target %s would be the source database; give the restored copy another name", target.Database)
+	}
+	if run.Codec == engine.MySQLPhysicalFormat && target.Port != 0 && source != "" {
+		// The restored instance answers on the target port, so the row check
+		// reads the copy rather than the instance the backup came from.
+		target.Database = source
 	}
 	clampRestoreParallel(run.Codec, &target)
 	job := RestoreRun{
@@ -1047,6 +1066,15 @@ func (a *App) executeRestore(ctx context.Context, run BackupRun, job RestoreRun,
 }
 
 func (a *App) restoreOnce(ctx context.Context, run BackupRun, source string, target RestoreTarget) (string, engine.RestoreStats, error) {
+	if run.Codec == engine.MySQLPhysicalFormat {
+		body, _, err := a.openRunObject(ctx, run.ID, source)
+		if err != nil {
+			return "", engine.RestoreStats{}, err
+		}
+		defer body.Close()
+		report, err := a.restoreMySQLPhysical(ctx, body, target)
+		return report, engine.RestoreStats{Streamed: true}, err
+	}
 	src := engine.Source{
 		Engine:       restoreEngineName(run.Codec),
 		Host:         target.Host,
@@ -1058,7 +1086,7 @@ func (a *App) restoreOnce(ctx context.Context, run BackupRun, source string, tar
 		Parallel:     target.Parallel,
 		ArchiveBytes: run.Bytes,
 	}
-	format := engine.Format{Name: run.Codec, CompressInPipeline: run.Codec == "mysql-sql" || run.Codec == "mariadb-sql"}
+	format := engine.Format{Name: run.Codec, CompressInPipeline: backup.Compressed(run.Codec)}
 	// Every pass opens the stored object again. A PostgreSQL restore asks
 	// twice, so the archive is read from storage twice and never copied.
 	open := func() (io.ReadCloser, error) {
@@ -1086,6 +1114,10 @@ func restoreEngine(codec string) (string, error) {
 	switch codec {
 	case "mysql-sql", "mariadb-sql", "pg-custom", "mongo-archive":
 		return restoreEngineName(codec), nil
+	case engine.MySQLPhysicalFormat:
+		// A MySQL physical backup unpacks into a data directory and starts a
+		// second server there, so it is not piped into a database name.
+		return engine.MySQL, nil
 	default:
 		if strings.HasPrefix(codec, "pg-base") {
 			return "", fmt.Errorf("a physical base backup is restored from the downloaded tar, not piped into a live server")
