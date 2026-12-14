@@ -1,0 +1,48 @@
+name: image
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: build the image
+        run: docker build -t dmsx:ci .
+      - name: start the container and check health
+        run: |
+          set -euo pipefail
+          docker run -d --name dmsx-ci -p 127.0.0.1:18081:8080 dmsx:ci
+          trap 'docker rm -f dmsx-ci >/dev/null 2>&1 || true' EXIT
+          for attempt in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18081/api/health >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:18081/api/health
+          docker exec dmsx-ci dmsx healthcheck
+          docker exec dmsx-ci sh -c 'command -v mysqldump pg_dump mongodump mongorestore mongosh restic gh-ost'
+      - name: save the image and record its digest
+        run: |
+          set -euo pipefail
+          docker image inspect dmsx:ci --format '{{.Id}}'
+          docker save dmsx:ci | gzip -1 > dmsx-image.tar.gz
+          sha256sum dmsx-image.tar.gz | tee image-sha256.txt
+      - name: upload the image archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dmsx-image
+          path: |
+            dmsx-image.tar.gz
+            image-sha256.txt
+          retention-days: 7

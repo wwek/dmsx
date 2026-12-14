@@ -1,0 +1,21 @@
+[Unit]
+Description=dmsx backup console and scheduler
+Documentation=https://github.com/wwek/dmsx
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=DMSX_ADDR=127.0.0.1:8080
+Environment=DMSX_DATA=%h/.local/share/dmsx
+EnvironmentFile=-%h/.config/dmsx/dmsx.env
+ExecStart=%h/.local/bin/dmsx serve
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+KillSignal=SIGTERM
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=default.target

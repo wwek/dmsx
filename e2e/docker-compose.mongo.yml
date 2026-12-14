@@ -1,0 +1,17 @@
+services:
+  mongo:
+    image: mongo:8
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: root
+      MONGO_INITDB_ROOT_PASSWORD: dmsx-e2e
+      MONGO_INITDB_DATABASE: shop
+    ports:
+      - "127.0.0.1:${DMSX_E2E_MONGO_PORT:-27019}:27017"
+    volumes:
+      - ./mongo-init.js:/docker-entrypoint-initdb.d/01-shop.js:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mongosh --quiet -u root -p dmsx-e2e --authenticationDatabase admin --eval 'db.adminCommand({ping:1}).ok' | grep -q 1"]
+      interval: 3s
+      timeout: 5s
+      retries: 40
+      start_period: 10s
