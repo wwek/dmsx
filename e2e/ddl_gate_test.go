@@ -36,7 +36,8 @@ func startStack(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := exec.Command(bin)
-	server.Env = append(os.Environ(), "DMSX_ADDR=127.0.0.1:18080", "DMSX_DATA="+t.TempDir())
+	addr := serverAddr(t)
+	server.Env = append(os.Environ(), "DMSX_ADDR="+addr, "DMSX_DATA="+t.TempDir())
 	server.Stdout, server.Stderr = os.Stdout, os.Stderr
 	if err := server.Start(); err != nil {
 		t.Fatal(err)
@@ -45,7 +46,7 @@ func startStack(t *testing.T) {
 		_ = server.Process.Kill()
 		_, _ = server.Process.Wait()
 	})
-	waitHealthy(t, "http://127.0.0.1:18080/api/health")
+	waitHealthy(t, baseURL+"/api/health")
 	sessionCookie = ""
 	signIn(t)
 }

@@ -47,12 +47,13 @@ func TestMySQLMultiDatabaseScope(t *testing.T) {
 	}
 	start := func() *exec.Cmd {
 		server := exec.Command(bin)
-		server.Env = append(os.Environ(), "DMSX_ADDR=127.0.0.1:18080", "DMSX_DATA="+data)
+		addr := serverAddr(t)
+		server.Env = append(os.Environ(), "DMSX_ADDR="+addr, "DMSX_DATA="+data)
 		server.Stdout, server.Stderr = os.Stdout, os.Stderr
 		if err := server.Start(); err != nil {
 			t.Fatal(err)
 		}
-		waitHealthy(t, "http://127.0.0.1:18080/api/health")
+		waitHealthy(t, baseURL+"/api/health")
 		return server
 	}
 	server := start()
@@ -374,7 +375,7 @@ func putJSON(t *testing.T, path string, body any) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	request, err := http.NewRequest(http.MethodPut, "http://127.0.0.1:18080"+path, bytes.NewReader(payload))
+	request, err := http.NewRequest(http.MethodPut, baseURL+path, bytes.NewReader(payload))
 	if err != nil {
 		t.Fatal(err)
 	}

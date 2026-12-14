@@ -81,13 +81,14 @@ func newArchiveHarness(t *testing.T) *archiveHarness {
 func (h *archiveHarness) start() {
 	h.t.Helper()
 	server := exec.Command(h.bin)
-	server.Env = append(os.Environ(), "DMSX_ADDR=127.0.0.1:18080", "DMSX_DATA="+h.dataDir)
+	addr := serverAddr(h.t)
+	server.Env = append(os.Environ(), "DMSX_ADDR="+addr, "DMSX_DATA="+h.dataDir)
 	server.Stdout, server.Stderr = os.Stdout, os.Stderr
 	if err := server.Start(); err != nil {
 		h.t.Fatal(err)
 	}
 	h.server = server
-	waitHealthy(h.t, "http://127.0.0.1:18080/api/health")
+	waitHealthy(h.t, baseURL+"/api/health")
 	if !h.signedIn {
 		signIn(h.t)
 		h.signedIn = true

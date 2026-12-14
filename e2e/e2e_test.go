@@ -40,7 +40,8 @@ func TestMySQLBackupArchiveAndColdQuery(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := exec.Command(bin)
-	server.Env = append(os.Environ(), "DMSX_ADDR=127.0.0.1:18080", "DMSX_DATA="+data)
+	addr := serverAddr(t)
+	server.Env = append(os.Environ(), "DMSX_ADDR="+addr, "DMSX_DATA="+data)
 	server.Stdout, server.Stderr = os.Stdout, os.Stderr
 	if err := server.Start(); err != nil {
 		t.Fatal(err)
@@ -49,7 +50,7 @@ func TestMySQLBackupArchiveAndColdQuery(t *testing.T) {
 		_ = server.Process.Kill()
 		_, _ = server.Process.Wait()
 	})
-	waitHealthy(t, "http://127.0.0.1:18080/api/health")
+	waitHealthy(t, baseURL+"/api/health")
 	signIn(t)
 
 	database := postJSON(t, "/api/databases", map[string]any{
@@ -199,7 +200,8 @@ func TestMySQLOnlineDDL(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := exec.Command(bin)
-	server.Env = append(os.Environ(), "DMSX_ADDR=127.0.0.1:18080", "DMSX_DATA="+data)
+	addr := serverAddr(t)
+	server.Env = append(os.Environ(), "DMSX_ADDR="+addr, "DMSX_DATA="+data)
 	server.Stdout, server.Stderr = os.Stdout, os.Stderr
 	if err := server.Start(); err != nil {
 		t.Fatal(err)
@@ -208,7 +210,7 @@ func TestMySQLOnlineDDL(t *testing.T) {
 		_ = server.Process.Kill()
 		_, _ = server.Process.Wait()
 	})
-	waitHealthy(t, "http://127.0.0.1:18080/api/health")
+	waitHealthy(t, baseURL+"/api/health")
 	sessionCookie = ""
 	signIn(t)
 
@@ -261,7 +263,8 @@ func TestMySQLOnlineDDLCutoverOnLargeTable(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := exec.Command(bin)
-	server.Env = append(os.Environ(), "DMSX_ADDR=127.0.0.1:18080", "DMSX_DATA="+data)
+	addr := serverAddr(t)
+	server.Env = append(os.Environ(), "DMSX_ADDR="+addr, "DMSX_DATA="+data)
 	server.Stdout, server.Stderr = os.Stdout, os.Stderr
 	if err := server.Start(); err != nil {
 		t.Fatal(err)
@@ -270,7 +273,7 @@ func TestMySQLOnlineDDLCutoverOnLargeTable(t *testing.T) {
 		_ = server.Process.Kill()
 		_, _ = server.Process.Wait()
 	})
-	waitHealthy(t, "http://127.0.0.1:18080/api/health")
+	waitHealthy(t, baseURL+"/api/health")
 	sessionCookie = ""
 	signIn(t)
 
@@ -368,7 +371,8 @@ func TestMySQLBackupRestoreRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := exec.Command(bin)
-	server.Env = append(os.Environ(), "DMSX_ADDR=127.0.0.1:18080", "DMSX_DATA="+data)
+	addr := serverAddr(t)
+	server.Env = append(os.Environ(), "DMSX_ADDR="+addr, "DMSX_DATA="+data)
 	server.Stdout, server.Stderr = os.Stdout, os.Stderr
 	if err := server.Start(); err != nil {
 		t.Fatal(err)
@@ -377,7 +381,7 @@ func TestMySQLBackupRestoreRoundTrip(t *testing.T) {
 		_ = server.Process.Kill()
 		_, _ = server.Process.Wait()
 	})
-	waitHealthy(t, "http://127.0.0.1:18080/api/health")
+	waitHealthy(t, baseURL+"/api/health")
 	sessionCookie = ""
 	signIn(t)
 
@@ -515,7 +519,8 @@ func TestMySQLArchiveToS3AndColdQuery(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := exec.Command(bin)
-	server.Env = append(os.Environ(), "DMSX_ADDR=127.0.0.1:18080", "DMSX_DATA="+data)
+	addr := serverAddr(t)
+	server.Env = append(os.Environ(), "DMSX_ADDR="+addr, "DMSX_DATA="+data)
 	server.Stdout, server.Stderr = os.Stdout, os.Stderr
 	if err := server.Start(); err != nil {
 		t.Fatal(err)
@@ -524,7 +529,7 @@ func TestMySQLArchiveToS3AndColdQuery(t *testing.T) {
 		_ = server.Process.Kill()
 		_, _ = server.Process.Wait()
 	})
-	waitHealthy(t, "http://127.0.0.1:18080/api/health")
+	waitHealthy(t, baseURL+"/api/health")
 	sessionCookie = ""
 	signIn(t)
 
@@ -614,7 +619,8 @@ func TestMySQLArchiveToQiniuAndColdQuery(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := exec.Command(bin)
-	server.Env = append(os.Environ(), "DMSX_ADDR=127.0.0.1:18080", "DMSX_DATA="+data)
+	addr := serverAddr(t)
+	server.Env = append(os.Environ(), "DMSX_ADDR="+addr, "DMSX_DATA="+data)
 	server.Stdout, server.Stderr = os.Stdout, os.Stderr
 	if err := server.Start(); err != nil {
 		t.Fatal(err)
@@ -623,7 +629,7 @@ func TestMySQLArchiveToQiniuAndColdQuery(t *testing.T) {
 		_ = server.Process.Kill()
 		_, _ = server.Process.Wait()
 	})
-	waitHealthy(t, "http://127.0.0.1:18080/api/health")
+	waitHealthy(t, baseURL+"/api/health")
 	sessionCookie = ""
 	signIn(t)
 
@@ -859,6 +865,15 @@ var sessionCookie string
 // default; one that starts its own server on another port, because a second
 // run of the suite may already hold 18080, sets it before it signs in.
 var baseURL = "http://127.0.0.1:18080"
+
+// serverAddr asks the kernel for a free port and points the helpers at it, so
+// two runs of the suite on one machine do not fight over 18080.
+func serverAddr(t *testing.T) string {
+	t.Helper()
+	addr := fmt.Sprintf("127.0.0.1:%d", freePort(t))
+	baseURL = "http://" + addr
+	return addr
+}
 
 func signIn(t *testing.T) {
 	t.Helper()

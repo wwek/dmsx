@@ -233,13 +233,10 @@ func startPhysicalStack(t *testing.T) (string, physicalScratch) {
 	}
 	data := scratchDir(t, "physical-data")
 	tmp := scratchDir(t, "physical-tmp")
-	// The suite's other tests keep 18080, and a second run of it may hold that
-	// port at the same time, so this test asks the kernel for a free one.
-	port := freePort(t)
-	baseURL = fmt.Sprintf("http://127.0.0.1:%d", port)
+	addr := serverAddr(t)
 	server := exec.Command(bin)
 	server.Env = append(os.Environ(),
-		fmt.Sprintf("DMSX_ADDR=127.0.0.1:%d", port),
+		"DMSX_ADDR="+addr,
 		"DMSX_DATA="+data,
 		// Everything dmsx stages locally lands here, so the test can show the
 		// backup left nothing behind.
