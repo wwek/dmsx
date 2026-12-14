@@ -172,7 +172,8 @@
 5. **权限**：备份账号需要 `BACKUP_ADMIN`、`PROCESS`、`RELOAD`、`LOCK TABLES`、`REPLICATION CLIENT`，8.4 还要 `performance_schema.log_status` / `keyring_component_status` / `replication_group_members` 的 `SELECT`。
 6. **wal-g 的设计（学思路，不抄代码）**：它把流式备份拆成三个可配置命令——`WALG_STREAM_CREATE_COMMAND`（`xtrabackup --backup --stream=xbstream --datadir=...`）、`WALG_STREAM_RESTORE_COMMAND`（`xbstream -x -C <datadir>`）、`WALG_MYSQL_BACKUP_PREPARE_COMMAND`（`xtrabackup --prepare --target-dir=<datadir>`），恢复步骤写的是"停库 → 清 datadir → fetch+prepare → 起库 → 按需 `SET GTID_PURGED`"。dmsx 的备份脚本、解包脚本、prepare 就是这三段，但用 Go 拼且密码走 stdin。
 7. **wal-g 踩过的坑**：单流压缩是单线程，1.1TB 的库上 `xtrabackup | pzstd` 40 分钟、wal-g 单流 2 小时 35 分，最后靠 `WALG_STREAM_SPLITTER_PARTITIONS` 分片并行才追平（issue #1657）。dmsx 目前也是单流 + 单 zstd writer，大库会是同一个瓶颈，已记入遗留问题。
-8. **增量**：wal-g 明确"增量只在 `xtrabackup-push` 里支持"，因为它要理解 xtrabackup 的文件格式。dmsx 不做：增量链的 prepare 需要父备份的文件留在数据库主机上，与"不留中间文件"的约束冲突。
+8. **8.4 删掉了 `--no-timestamp`**：真机 `xtrabackup 8.4.0-8` 收到该参数直接报 `xtrabackup: [ERROR] unknown option '--no-timestamp'` 并退出 1；流式备份本身也不生成时间戳子目录，所以 dmsx 不传它（网上 8.0 时代的示例常带这个参数）。
+9. **增量**：wal-g 明确"增量只在 `xtrabackup-push` 里支持"，因为它要理解 xtrabackup 的文件格式。dmsx 不做：增量链的 prepare 需要父备份的文件留在数据库主机上，与"不留中间文件"的约束冲突。
 
 判断依据：备份用 `--stream=xbstream` 直连管道，恢复用"解包到新数据目录 + prepare + 临时起实例校验"，是既不落中间文件、又能真正读出数据的唯一组合；代价是恢复目标必须是主机上的数据目录，不能像逻辑备份那样恢复成另一个库名。
 
