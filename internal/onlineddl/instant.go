@@ -64,8 +64,8 @@ func TryFastPath(ctx context.Context, src engine.Source, database, table, body s
 		attempt.Reason = fmt.Sprintf("the table already carries %d INSTANT row versions of %d; the ALTER is sent as INPLACE instead", versions, int64(64))
 	}
 	started := time.Now()
-	statement := fastPathSQL(database, table, body, algorithm, opts.LockWaitSeconds)
-	output, err := engine.QueryMySQL(ctx, src, statement)
+	setup, statement := fastPathSQL(database, table, body, algorithm, opts.LockWaitSeconds)
+	output, err := engine.ExecMySQLSession(ctx, src, setup, statement)
 	attempt.Elapsed = time.Since(started).Round(time.Millisecond).String()
 	attempt.Algorithm = algorithm
 	if err != nil {
@@ -89,20 +89,21 @@ func chooseAlgorithm(versions, limit int64) string {
 	return "INSTANT"
 }
 
-// fastPathSQL is the one statement the fast path sends. The lock wait bounds
-// how long it may queue behind another session's metadata lock.
+// fastPathSQL is the two statements the fast path sends, in that order: the
+// session setting and the ALTER that needs it. The lock wait bounds how long
+// the ALTER may queue behind another session's metadata lock.
 //
 // LOCK=NONE is added for INPLACE only. MySQL 8.4 rejects an INSTANT change that
 // also names a lock level ("Incorrect usage of ALGORITHM=INSTANT and
 // LOCK=NONE/SHARED/EXCLUSIVE"): an INSTANT change is a data-dictionary edit and
 // never takes one, so asking for it explicitly is an error rather than a wish.
-func fastPathSQL(database, table, body, algorithm string, lockWaitSeconds int) string {
+func fastPathSQL(database, table, body, algorithm string, lockWaitSeconds int) (string, string) {
 	body = strings.TrimRight(strings.TrimSpace(body), ",")
 	statement := fmt.Sprintf("ALTER TABLE %s.%s %s, ALGORITHM=%s", quoteIdent(database), quoteIdent(table), body, algorithm)
 	if algorithm != "INSTANT" {
 		statement += ", LOCK=NONE"
 	}
-	return fmt.Sprintf("SET SESSION lock_wait_timeout = %d; %s", lockWaitSeconds, statement)
+	return fmt.Sprintf("SET SESSION lock_wait_timeout = %d", lockWaitSeconds), statement
 }
 
 // namesAlgorithm reports whether the statement already chooses an algorithm or

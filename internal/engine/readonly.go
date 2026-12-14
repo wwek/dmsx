@@ -63,16 +63,21 @@ func newBackupUser() (BackupUser, error) {
 	return BackupUser{Username: "dmsx_ro_" + hex.EncodeToString(suffix[:]), Password: string(password)}, nil
 }
 
-// mysqlBackupUserStatements is the login a logical backup runs as. RELOAD is
-// on the list because a run that covers several databases holds FLUSH TABLES
-// WITH READ LOCK while its worker snapshots start; without it every database
-// is read from its own read view and the run says so in its manifest. TRIGGER
-// and EVENT are what SHOW CREATE TRIGGER and SHOW CREATE EVENT need.
+// mysqlBackupUserStatements is the login a logical backup runs as. TRIGGER and
+// EVENT are what SHOW CREATE TRIGGER and SHOW CREATE EVENT need.
+//
+// RELOAD and REPLICATION CLIENT are granted on *.* and not on the database:
+// they are global privileges, and a GRANT that names both a database scope and
+// a global privilege is refused (1221). RELOAD is what lets a run hold FLUSH
+// TABLES WITH READ LOCK for one instant across the databases; without it each
+// database is read from its own read view and the manifest says so.
+// REPLICATION CLIENT reads the binary log position.
 func mysqlBackupUserStatements(username, password, database string) []string {
 	return []string{
 		fmt.Sprintf("CREATE USER '%s'@'%%' IDENTIFIED BY '%s'", username, password),
-		fmt.Sprintf("GRANT SELECT, SHOW VIEW, LOCK TABLES, TRIGGER, EVENT, RELOAD ON %s.* TO '%s'@'%%'",
+		fmt.Sprintf("GRANT SELECT, SHOW VIEW, LOCK TABLES, TRIGGER, EVENT ON %s.* TO '%s'@'%%'",
 			quoteMySQLIdent(database), username),
+		fmt.Sprintf("GRANT RELOAD, REPLICATION CLIENT ON *.* TO '%s'@'%%'", username),
 	}
 }
 

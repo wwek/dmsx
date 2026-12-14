@@ -119,21 +119,25 @@ func TestParseDropTableStatement(t *testing.T) {
 	}
 }
 
-func TestCreateObjectName(t *testing.T) {
-	cases := map[string]string{
-		"CREATE TABLE `orders` (\n `id` int\n)":                                       "orders",
-		"CREATE TABLE IF NOT EXISTS `orders` (`id` int)":                              "orders",
-		"create table `we``ird` (`id` int)":                                           "we`ird",
-		"CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `v` AS select 1":        "v",
-		"CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `shop`.`v` AS select 1": "v",
+func TestCreateObject(t *testing.T) {
+	cases := map[string]struct{ kind, name string }{
+		"CREATE TABLE `orders` (\n `id` int\n)":                                               {"table", "orders"},
+		"CREATE TABLE IF NOT EXISTS `orders` (`id` int)":                                      {"table", "orders"},
+		"create table `we``ird` (`id` int)":                                                   {"table", "we`ird"},
+		"CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `v` AS select 1":                {"view", "v"},
+		"CREATE ALGORITHM=UNDEFINED SQL SECURITY DEFINER VIEW `shop`.`v` AS select 1":         {"view", "v"},
+		"CREATE PROCEDURE `p_count`() BEGIN SELECT COUNT(*) INTO @n FROM `t`; END":            {"procedure", "p_count"},
+		"CREATE FUNCTION `f_double`(x INT) RETURNS int DETERMINISTIC BEGIN RETURN x * 2; END": {"function", "f_double"},
+		"CREATE TRIGGER `trg` BEFORE INSERT ON `t` FOR EACH ROW SET @a = 1":                   {"trigger", "trg"},
+		"CREATE EVENT `e` ON SCHEDULE EVERY 1 DAY DO DELETE FROM `t`":                         {"event", "e"},
 	}
 	for input, want := range cases {
-		got, ok := createObjectName(input)
-		if !ok || got != want {
-			t.Fatalf("%s\n gave %q %v, want %q", input, got, ok, want)
+		kind, name, ok := createObject(input)
+		if !ok || kind != want.kind || name != want.name {
+			t.Fatalf("%s\n gave %q %q %v, want %q %q", input, kind, name, ok, want.kind, want.name)
 		}
 	}
-	if name, ok := createObjectName("SET SESSION sql_mode = 'x'"); ok {
+	if _, name, ok := createObject("SET SESSION sql_mode = 'x'"); ok {
 		t.Fatalf("a session statement named %q", name)
 	}
 	if !isDropViewStatement("drop view if exists `v`") {

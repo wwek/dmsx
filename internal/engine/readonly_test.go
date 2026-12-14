@@ -54,7 +54,10 @@ func TestMySQLBackupUserStatements(t *testing.T) {
 	statements := strings.Join(mysqlBackupUserStatements(user.Username, user.Password, "shop"), "\n")
 	for _, want := range []string{
 		"CREATE USER '" + user.Username + "'@'%' IDENTIFIED BY '" + user.Password + "'",
-		"GRANT SELECT, SHOW VIEW, LOCK TABLES, TRIGGER, EVENT, RELOAD ON `shop`.* TO '" + user.Username + "'@'%'",
+		"GRANT SELECT, SHOW VIEW, LOCK TABLES, TRIGGER, EVENT ON `shop`.* TO '" + user.Username + "'@'%'",
+		// RELOAD and REPLICATION CLIENT are global privileges; granting them with
+		// a database scope is refused by the server (1221).
+		"GRANT RELOAD, REPLICATION CLIENT ON *.* TO '" + user.Username + "'@'%'",
 	} {
 		if !strings.Contains(statements, want) {
 			t.Fatalf("statements do not hold %q:\n%s", want, statements)

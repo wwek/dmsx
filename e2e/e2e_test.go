@@ -446,7 +446,10 @@ func TestMySQLBackupRestoreRoundTrip(t *testing.T) {
 	if restored["status"] != "success" {
 		t.Fatalf("restore %+v", restored)
 	}
-	if report, _ := restored["report"].(string); report != "tables=2" {
+	// A restore now reads its tables back, so the report names the rows and the
+	// digest verdict as well as the table count.
+	report, _ := restored["report"].(string)
+	if !strings.HasPrefix(report, "tables=2 rows=") || !strings.Contains(report, "digest=ok") {
 		t.Fatalf("restore report %q", report)
 	}
 

@@ -379,11 +379,12 @@ func dumpMySQLObjects(writer *scriptWriter, objects []mysqlObject) error {
 		if object.Kind == "event" && object.TimeZone != "" {
 			writer.statement("SET SESSION time_zone = " + quoteMode(object.TimeZone))
 		}
+		// Every object is cleared before it is created, so the script can be run
+		// again: a view needs a DROP of its own because DROP TABLE on a view is
+		// a no-op, and a routine, a trigger and an event each answer
+		// "already exists" to a second CREATE.
+		writer.statement(dropObjectStatement(object.Kind, object.Name))
 		if object.Kind == "view" {
-			// A view and a table share one namespace, and DROP TABLE on a view
-			// is a no-op, so the view needs a DROP of its own or the second run
-			// of this script stops on CREATE VIEW.
-			writer.statement("DROP VIEW IF EXISTS " + quoteMySQLIdent(object.Name))
 			writer.statement(object.Create)
 		} else {
 			// A routine or a trigger body holds semicolons, so the script
@@ -403,6 +404,27 @@ func dumpMySQLObjects(writer *scriptWriter, objects []mysqlObject) error {
 		writer.statement("SET NAMES utf8mb4")
 	}
 	return nil
+}
+
+// dropObjectStatement is the statement that clears what an earlier run left
+// under one name. The kind picks the keyword: a routine, a trigger and an event
+// have name spaces of their own.
+func dropObjectStatement(kind, name string) string {
+	quoted := quoteMySQLIdent(name)
+	switch kind {
+	case "view":
+		return "DROP VIEW IF EXISTS " + quoted
+	case "procedure":
+		return "DROP PROCEDURE IF EXISTS " + quoted
+	case "function":
+		return "DROP FUNCTION IF EXISTS " + quoted
+	case "trigger":
+		return "DROP TRIGGER IF EXISTS " + quoted
+	case "event":
+		return "DROP EVENT IF EXISTS " + quoted
+	default:
+		return "DROP TABLE IF EXISTS " + quoted
+	}
 }
 
 // charsetName accepts only a plain name, so a value read from the server

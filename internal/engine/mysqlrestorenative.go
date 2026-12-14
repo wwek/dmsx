@@ -229,13 +229,13 @@ func (r *nativeRestore) exec(ctx context.Context, statement string) error {
 		// before a retry. The name comes from the statement that failed, so a
 		// name it does not name is never dropped.
 		if mysqlObjectExists(err) && fixups < 2 {
-			name, ok := createObjectName(statement)
+			kind, name, ok := createObject(statement)
 			if !ok {
-				name = r.lastDropped
+				kind, name = "", r.lastDropped
 			}
 			if name != "" {
 				fixups++
-				if dropErr := r.dropObject(ctx, name); dropErr == nil {
+				if dropErr := r.dropObject(ctx, kind, name); dropErr == nil {
 					attempt--
 					continue
 				}
@@ -275,13 +275,36 @@ func (r *nativeRestore) remember(statement string) {
 	r.session.preamble = append(r.session.preamble, trimmed)
 }
 
-// dropObject clears whatever holds one name: a table or a view.
-func (r *nativeRestore) dropObject(ctx context.Context, name string) error {
+// dropObject clears whatever holds one name. The kind the failing statement
+// asked for picks the statement, so a table that happens to carry the name of a
+// routine is left alone; only a table and a view share one name space, and both
+// are cleared together.
+func (r *nativeRestore) dropObject(ctx context.Context, kind, name string) error {
 	quoted := quoteMySQLIdent(name)
-	if err := r.session.Exec(ctx, "DROP TABLE IF EXISTS "+quoted); err != nil {
-		return err
+	var statements []string
+	switch kind {
+	case "view":
+		statements = []string{"DROP VIEW IF EXISTS " + quoted, "DROP TABLE IF EXISTS " + quoted}
+	case "procedure", "function":
+		statements = []string{"DROP " + strings.ToUpper(kind) + " IF EXISTS " + quoted}
+	case "trigger":
+		statements = []string{"DROP TRIGGER IF EXISTS " + quoted}
+	case "event":
+		statements = []string{"DROP EVENT IF EXISTS " + quoted}
+	default:
+		statements = []string{"DROP TABLE IF EXISTS " + quoted, "DROP VIEW IF EXISTS " + quoted}
 	}
-	return r.session.Exec(ctx, "DROP VIEW IF EXISTS "+quoted)
+	for _, statement := range statements {
+		if err := r.session.Exec(ctx, statement); err != nil {
+			// The name held something of another kind. The CREATE that follows
+			// reports that, and the next attempt clears it.
+			if mysqlObjectMissing(err) || mysqlNotAView(err) {
+				continue
+			}
+			return err
+		}
+	}
+	return nil
 }
 
 // renameToTarget rewrites the source database name a view names itself and its
@@ -326,22 +349,31 @@ func parseDropTableStatement(statement string) (string, bool) {
 	return strings.ReplaceAll(name[1:len(name)-1], "``", "`"), true
 }
 
-// createObjectName reads the name a CREATE TABLE or a CREATE VIEW occupies.
-// The server reports 1050 on that name, so a retry clears exactly it.
-func createObjectName(statement string) (string, bool) {
+// createObject reads the kind and the name a CREATE statement occupies. The
+// server aborts on that name, so a retry clears exactly it. The keyword that
+// comes first wins: a routine body may name a table later on.
+func createObject(statement string) (string, string, bool) {
 	upper := strings.ToUpper(statement)
-	for _, keyword := range []string{" TABLE ", " VIEW "} {
-		index := strings.Index(upper, keyword)
-		if index < 0 {
+	at, keyword := -1, ""
+	for _, candidate := range []string{" TABLE ", " VIEW ", " PROCEDURE ", " FUNCTION ", " TRIGGER ", " EVENT "} {
+		index := strings.Index(upper, candidate)
+		if index < 0 || (at >= 0 && index > at) {
 			continue
 		}
-		rest := strings.TrimSpace(statement[index+len(keyword):])
-		if len(rest) >= len("IF NOT EXISTS") && strings.EqualFold(rest[:len("IF NOT EXISTS")], "IF NOT EXISTS") {
-			rest = strings.TrimSpace(rest[len("IF NOT EXISTS"):])
-		}
-		return readMySQLObjectName(rest)
+		at, keyword = index, candidate
 	}
-	return "", false
+	if at < 0 {
+		return "", "", false
+	}
+	rest := strings.TrimSpace(statement[at+len(keyword):])
+	if len(rest) >= len("IF NOT EXISTS") && strings.EqualFold(rest[:len("IF NOT EXISTS")], "IF NOT EXISTS") {
+		rest = strings.TrimSpace(rest[len("IF NOT EXISTS"):])
+	}
+	name, ok := readMySQLObjectName(rest)
+	if !ok {
+		return "", "", false
+	}
+	return strings.ToLower(strings.TrimSpace(keyword)), name, true
 }
 
 // readMySQLObjectName reads `db`.`name`, `name` or a bare name from the front of
@@ -398,9 +430,26 @@ func expectationsRows(expectations []nativeTableExpectation) int64 {
 	return rows
 }
 
+// mysqlObjectExists is the server saying the name is taken: a table or a view
+// (1050), a procedure or a function (1304), a trigger (1359), an event (1537).
 func mysqlObjectExists(err error) bool {
 	code, ok := mysqlErrorCode(err)
-	return ok && code == 1050
+	switch code {
+	case 1050, 1304, 1359, 1537:
+		return ok
+	}
+	return false
+}
+
+// mysqlObjectMissing is a DROP IF EXISTS that still reported the object as
+// absent: the name holds something of another kind.
+func mysqlObjectMissing(err error) bool {
+	code, ok := mysqlErrorCode(err)
+	switch code {
+	case 1305, 1360, 1539:
+		return ok
+	}
+	return false
 }
 
 // mysqlNotAView is ER_WRONG_OBJECT: "'x' is not VIEW".
