@@ -450,7 +450,10 @@ func TestMySQLBackupRestoreRoundTrip(t *testing.T) {
 	if restored["status"] != "success" {
 		t.Fatalf("restore %+v", restored)
 	}
-	if report, _ := restored["report"].(string); report != "tables=2" {
+	// A restore now reads its tables back, so the report names the rows and the
+	// digest verdict as well as the table count.
+	report, _ := restored["report"].(string)
+	if !strings.HasPrefix(report, "tables=2 rows=") || !strings.Contains(report, "digest=ok") {
 		t.Fatalf("restore report %q", report)
 	}
 
@@ -767,6 +770,9 @@ func mysqlExec(t *testing.T, query string) {
 // A second run of the suite must not tear down the first one's containers, so
 // the compose project, the published MySQL port and an optional overlay all
 // come from the environment. The shared compose file is left as it is.
+// Two suites may run at the same time — an agent working beside another one,
+// for instance — so the project name and the host ports can be moved out of
+// the way with the environment. Without it nothing changes.
 func e2eProject() string {
 	if name := os.Getenv("DMSX_E2E_PROJECT"); name != "" {
 		return name

@@ -121,13 +121,25 @@
 | 项 | 内容 |
 | --- | --- |
 | 定位 | 多线程逻辑备份/恢复，按表分文件，一致快照 |
-| 来源 | <https://github.com/mydumper/mydumper>（README + `docs/`） |
-| 在 dmsx 的落点 | plan.md 3.2 节"积木"之一；暂未采用 |
+| 来源 | <https://github.com/mydumper/mydumper>（README + `docs/html/mydumper_usage.html` + `docs/html/myloader_usage.html`） |
+| 许可证 | **GPL-3.0**（`LICENSE` 为 GNU GPL v3，2026-12-14 取用）。dmsx 不拷它的代码：只按行为对照，实现用 Go 重写 |
+| 在 dmsx 的落点 | `docs/mysql-logical.md` 第 7 节的对照清单；`internal/engine/mysqldumpnative.go` 与 `mysqlrestorenative.go` 按这些行为自己实现 |
 
 已提取事实：
 
-1. 一致性机制：`FLUSH TABLES WITH READ LOCK` → 各线程 `START TRANSACTION WITH CONSISTENT SNAPSHOT` → 全部就绪后 `UNLOCK TABLES`。
+1. 一致性机制（README "How does consistent snapshot work?"）：`FLUSH TABLES WITH READ LOCK` → 读元数据（`SHOW MASTER STATUS` 等）→ 各线程 `START TRANSACTION WITH CONSISTENT SNAPSHOT` → 全部就绪后 `UNLOCK TABLES`。README 同时写明**非事务引擎不在此保证内**。
+   → dmsx 用的是同一手法（写锁 + 每连接快照 + 锁内读位点），差别是位点优先读 `performance_schema.log_status`（一次读齐位点与 GTID），并把"没拿到锁"这件事写进 manifest。
 2. 输出是**每表一个文件 + 元数据**，不是单流；`--exec` 可对每个文件跑外部命令（gzip 等），但 `--exec` 单线程。
+   → dmsx 要的是单流直传存储（硬约束），所以按表并行读、语句级串行写同一条管道。
+3. `-t, --threads`：默认 4（0 = CPU 数）。
+4. `-r, --rows`：按行数切块；`-F, --chunk-filesize`：按 MB 切文件。
+   → dmsx 不切块读（一次结果集顺序读，InnoDB 天然按主键顺序），切块落在写入侧：一条 `INSERT` 最多 1000 行或 512 KiB。
+5. `-s, --statement-size`：`INSERT` 目标字节数，默认 1000000。
+6. `--skip-definer` / `--replace-definer`（mydumper 与 myloader 都有）：去掉或替换 `CREATE` 里的 DEFINER，默认不改。
+   → dmsx 默认去掉（恢复到另一个实例不需要源实例的账号），理由与 myloader 的 `--skip-definer` 相同。
+7. `--tz-utc` 默认开：dump 顶部 `SET TIME_ZONE='+00:00'`，让 TIMESTAMP 跨时区可搬。
+   → dmsx 的脚本头同样 `SET SESSION time_zone='+00:00'`，恢复会话也用同一值时区。
+8. `--stream` 的取值（`NO_STREAM` / `NO_DELETE` / `NO_STREAM_AND_NO_DELETE` / `UNPACK` / `TRADITIONAL`）说明它的"流"仍是**先落文件再输出**；dmsx 的流是边读边写，不落本地文件。
 3. 对超大字串主键有专门的 planner（`--string-pk-planner=metadata` + `--max-char-size` + `--string-pk-planner-max-prefixes`），用 EXPLAIN 探测把表切成前缀块。
 4. 有 `[db.table]` 级配置：`where`、`limit`、`columns_on_select` 等。
 5. 备份期间慢查询会导致 dump 中止或被杀（官方作为"预防措施"写明）。
@@ -384,5 +396,6 @@
 3. **MySQL 版本相关**：在目标实例上查 `SELECT VERSION()`；INSTANT 的默认算法与 row version 上限随版本变化（8.4 → 64；9.1 → 255）。查 `SELECT NAME, TOTAL_ROW_VERSIONS FROM INFORMATION_SCHEMA.INNODB_TABLES` 确认余量。
 4. **restic**：`restic version`；`restic backup --help | grep -E 'stdin-from-command|stdin-filename'`；退出码见文档 "Exit status codes"。4.1.1 表里那几条要重跑才能确认：`restic cat config` 对空路径的退出码（10）、`backup --json` 的行形态、`forget --json` 的数组形态。
 5. **pg_restore**：`pg_restore --version`（并行恢复要求服务端版本 ≥ 客户端 dump 版本）；`pg_restore --help | grep -E 'use-list|jobs|exit-on-error'`；能否"归档走 stdin"只在 3.2.1 那三条实测里成立，升级后要重跑 e2e `TestPostgresLogicalRestoreStreams`。
-6. **平台类**：直接看上游 README 的功能表/Key Features 是否变化。这类项目的功能面半年就会变，引用时**带上取用日期**。
-7. 每次复核完，回来更新本文的"取用日期"和各条事实；不要只在会话里说一句"仍然有效"。
+6. **mydumper**：`LICENSE` 头部是否仍是 GPL-3.0（许可证变了要重看第 3.1 节）；`grep -n 'consistent snapshot' README.md` 确认一致性算法未变；`grep -E '^--skip-definer|^-t, --threads|^-s, --statement-size' docs/html/mydumper_usage.html` 确认这几个 flag 仍在。
+7. **平台类**：直接看上游 README 的功能表/Key Features 是否变化。这类项目的功能面半年就会变，引用时**带上取用日期**。
+8. 每次复核完，回来更新本文的"取用日期"和各条事实；不要只在会话里说一句"仍然有效"。

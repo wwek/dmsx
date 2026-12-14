@@ -51,7 +51,15 @@ export function BackupsPage({
     (r) =>
       r.status === 'success' &&
       !!r.codec &&
-      ['mysql-sql', 'mariadb-sql', 'pg-custom', 'mongo-archive', 'mysql-xbstream'].includes(r.codec),
+      [
+        'mysql-sql',
+        'mariadb-sql',
+        'mysql-native',
+        'mariadb-native',
+        'mysql-xbstream',
+        'pg-custom',
+        'mongo-archive',
+      ].includes(r.codec),
   )
   const restoreRun = logicalRestores.find((row) => row.id === restoreRunId) || null
   useEffect(() => {
@@ -101,6 +109,7 @@ export function BackupsPage({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [database.id, database.engine])
   const canPhysical = physicalEngine && physical?.available === true
+  const canNativeDump = database.engine === 'mysql' || database.engine === 'mariadb'
   const showPitr =
     postgresPhysical &&
     (configs.some((c) => c.method === 'physical') || walSegments.length > 0)
@@ -135,6 +144,8 @@ export function BackupsPage({
       databases: planScope.length === scopeDbs.length ? [] : planScope,
       physicalMode: data.method === 'physical' ? data.physicalMode || 'full' : '',
       physicalCodec: data.method === 'physical' ? data.physicalCodec || '' : '',
+      dumpTool: canNativeDump && data.method !== 'physical' ? data.dumpTool || 'native' : '',
+      parallel: canNativeDump && data.method !== 'physical' ? Number(data.parallel || 0) : 0,
       walEnabled:
         data.method === 'physical' &&
         (form.elements.namedItem('walEnabled') as HTMLInputElement | null)?.checked === true,
@@ -237,6 +248,22 @@ export function BackupsPage({
             {physicalEngine && physical ? t.backups.physicalUnavailable : t.backups.physicalPgOnly}
             {physical?.reason ? ` ${physical.reason}` : ''}
           </p>
+        ) : null}
+        {canNativeDump && method !== 'physical' ? (
+          <>
+            <label>
+              {t.backups.dumpTool}
+              <select name="dumpTool" defaultValue={edit?.dumpTool || 'native'}>
+                <option value="native">{t.backups.dumpToolNative}</option>
+                <option value="client">{t.backups.dumpToolClient}</option>
+              </select>
+            </label>
+            <label>
+              {t.backups.dumpWorkers}
+              <input name="parallel" type="number" min={0} max={16} defaultValue={edit?.parallel || 0} />
+            </label>
+            <p className="muted">{t.backups.dumpToolHint}</p>
+          </>
         ) : null}
         {method === 'physical' && postgresPhysical ? (
           <>

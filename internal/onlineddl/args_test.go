@@ -171,8 +171,14 @@ func TestAlgorithmFollowsRowVersions(t *testing.T) {
 // The fast path names the algorithm and the lock level, and a statement that
 // already chooses one is left alone.
 func TestFastPathStatement(t *testing.T) {
-	sql := fastPathSQL("shop", "orders", "ADD COLUMN a int", "INSTANT", 10)
-	for _, want := range []string{"lock_wait_timeout = 10", "ALTER TABLE `shop`.`orders` ADD COLUMN a int", "ALGORITHM=INSTANT"} {
+	setup, sql := fastPathSQL("shop", "orders", "ADD COLUMN a int", "INSTANT", 10)
+	if setup != "SET SESSION lock_wait_timeout = 10" {
+		t.Fatalf("the session setting is %q", setup)
+	}
+	if strings.Contains(sql, ";") {
+		t.Fatalf("the ALTER carries a second statement, which the driver refuses: %q", sql)
+	}
+	for _, want := range []string{"ALTER TABLE `shop`.`orders` ADD COLUMN a int", "ALGORITHM=INSTANT"} {
 		if !strings.Contains(sql, want) {
 			t.Fatalf("%q is missing from %q", want, sql)
 		}
@@ -181,7 +187,7 @@ func TestFastPathStatement(t *testing.T) {
 	if strings.Contains(sql, "LOCK=") {
 		t.Fatalf("an INSTANT change was sent with a lock level, which the server rejects: %q", sql)
 	}
-	inplace := fastPathSQL("shop", "orders", "MODIFY COLUMN a bigint NOT NULL", "INPLACE", 5)
+	_, inplace := fastPathSQL("shop", "orders", "MODIFY COLUMN a bigint NOT NULL", "INPLACE", 5)
 	if !strings.Contains(inplace, "ALGORITHM=INPLACE, LOCK=NONE") {
 		t.Fatalf("an INPLACE change did not ask for the least locking level: %q", inplace)
 	}

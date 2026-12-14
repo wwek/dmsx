@@ -6,10 +6,23 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
+
+// pgHostPort is the host port the PostgreSQL container publishes. The compose
+// file reads the same variable, so a suite that moved its ports still reaches
+// its own container.
+func pgHostPort() int {
+	if text := os.Getenv("DMSX_E2E_PG_PORT"); text != "" {
+		if port, err := strconv.Atoi(text); err == nil && port > 0 {
+			return port
+		}
+	}
+	return 15432
+}
 
 // A3-7: a PostgreSQL logical restore without parallel jobs never writes the
 // dump to a local file. With -j the dump is staged under the data directory,
@@ -30,10 +43,10 @@ func TestPostgresLogicalRestoreStreams(t *testing.T) {
 
 	const (
 		host     = "127.0.0.1"
-		port     = 15432
 		user     = "dmsx"
 		password = "dmsx-e2e"
 	)
+	port := pgHostPort()
 	pgQuery(t, psql, "postgres", "CREATE DATABASE pgstream")
 	pgQuery(t, psql, "pgstream", `CREATE TABLE events (
 		id BIGINT NOT NULL PRIMARY KEY,
@@ -154,7 +167,7 @@ func pgTools(t *testing.T) (dump, restore, psql string) {
 
 func pgQuery(t *testing.T, psql, database, statement string) {
 	t.Helper()
-	cmd := exec.Command(psql, "-h", "127.0.0.1", "-p", "15432", "-U", "dmsx", "-d", database,
+	cmd := exec.Command(psql, "-h", "127.0.0.1", "-p", strconv.Itoa(pgHostPort()), "-U", "dmsx", "-d", database,
 		"-v", "ON_ERROR_STOP=1", "-q", "-c", statement)
 	cmd.Env = append(os.Environ(), "PGPASSWORD=dmsx-e2e", "PGSSLMODE=disable",
 		"TMPDIR="+filepath.Join(repoRoot(t), "e2e", ".local", "tmp"))
@@ -165,7 +178,7 @@ func pgQuery(t *testing.T, psql, database, statement string) {
 
 func pgScalar(t *testing.T, psql, database, query string) string {
 	t.Helper()
-	cmd := exec.Command(psql, "-h", "127.0.0.1", "-p", "15432", "-U", "dmsx", "-d", database,
+	cmd := exec.Command(psql, "-h", "127.0.0.1", "-p", strconv.Itoa(pgHostPort()), "-U", "dmsx", "-d", database,
 		"-t", "-A", "-v", "ON_ERROR_STOP=1", "-c", query)
 	cmd.Env = append(os.Environ(), "PGPASSWORD=dmsx-e2e", "PGSSLMODE=disable",
 		"TMPDIR="+filepath.Join(repoRoot(t), "e2e", ".local", "tmp"))

@@ -196,6 +196,12 @@ const en: Messages = {
     physicalModeIncr: 'Full + incremental (PG 17+)',
     walEnabled: 'Archive WAL after a successful backup',
     physicalCodec: 'Physical compression',
+    dumpTool: 'MySQL dump writer',
+    dumpToolNative: 'dmsx writer (no client tool)',
+    dumpToolClient: 'mysqldump / mariadb-dump',
+    dumpToolHint:
+      'The dmsx writer reads every ticked database from one read view and needs no client on this host. The client tools stay as a fallback.',
+    dumpWorkers: 'Tables read at once',
     parallel: 'pg_restore jobs',
     verify: 'Count tables after restore',
     schedule: 'Schedule',

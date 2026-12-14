@@ -196,6 +196,12 @@ const zh: Messages = {
     physicalModeIncr: '全量 + 增量（PG 17+）',
     walEnabled: '备份成功后开启 WAL 归档',
     physicalCodec: '物理压缩',
+    dumpTool: 'MySQL 导出方式',
+    dumpToolNative: 'dmsx 自研（不依赖客户端）',
+    dumpToolClient: 'mysqldump / mariadb-dump',
+    dumpToolHint:
+      '自研导出把勾选的库读在同一个快照里，本机不需要任何客户端工具；客户端工具作为备用方式保留。',
+    dumpWorkers: '同时读取的表数',
     parallel: 'pg_restore 并行度',
     verify: '恢复后做一次表计数校验',
     schedule: '调度',

@@ -7,23 +7,20 @@ import (
 	"strconv"
 )
 
-// Ping checks that the client tool can reach the server. It does not dump data.
+// Ping checks that dmsx can reach the server. It does not dump data.
 func Ping(ctx context.Context, src Source) error {
 	switch src.Engine {
 	case MySQL, MariaDB:
-		bin := "mysql"
-		maria := src.Engine == MariaDB
-		if maria {
-			bin = "mariadb"
-		}
-		cnf, err := writeMyCNF(src, maria)
+		session, err := openMySQLSession(ctx, src)
 		if err != nil {
 			return err
 		}
-		defer cnf.remove()
-		args := append([]string{cnf.arg()}, myClientArgs(ctx, bin, maria)...)
-		args = append(args, "-e", "SELECT 1")
-		return run(ctx, bin, args, nil, nil, io.Discard)
+		defer session.Close()
+		var one int
+		if err := session.Conn().QueryRowContext(ctx, "SELECT 1").Scan(&one); err != nil {
+			return mysqlError(src, "SELECT 1", err)
+		}
+		return nil
 	case PostgreSQL:
 		pass, err := writePGPass(src)
 		if err != nil {

@@ -117,13 +117,20 @@ func run(ctx context.Context, dump dumpFunc, compress, encrypt bool, master stri
 }
 
 func declaredFormat(src engine.Source) engine.Format {
+	native := src.DumpMode != engine.DumpClient
 	switch src.Engine {
 	case engine.MySQL:
 		if src.Physical {
 			return engine.Format{Name: engine.MySQLPhysicalFormat, Extension: ".xbstream", CompressInPipeline: true}
 		}
+		if native {
+			return engine.Format{Name: "mysql-native", Extension: ".sql.zst", CompressInPipeline: true}
+		}
 		return engine.Format{Name: "mysql-sql", Extension: ".sql.zst", CompressInPipeline: true}
 	case engine.MariaDB:
+		if native {
+			return engine.Format{Name: "mariadb-native", Extension: ".sql.zst", CompressInPipeline: true}
+		}
 		return engine.Format{Name: "mariadb-sql", Extension: ".sql.zst", CompressInPipeline: true}
 	case engine.MongoDB:
 		return engine.Format{Name: "mongo-archive", Extension: ".archive.gz"}
@@ -164,12 +171,7 @@ func (c *countWriter) Write(p []byte) (int, error) {
 // Compressed reports whether a stored object passed through the pipeline's
 // zstd encoder. A tool that compresses its own output is stored as it came.
 func Compressed(codec string) bool {
-	switch codec {
-	case "mysql-sql", "mariadb-sql", engine.MySQLPhysicalFormat:
-		return true
-	default:
-		return false
-	}
+	return engine.CompressedInPipeline(codec)
 }
 
 // OpenStored unwraps encryption and pipeline zstd. Tool-compressed archives

@@ -103,6 +103,10 @@ export type BackupConfig = {
   excludeTables?: string[]
   includeSchemas?: string[]
   excludeTableData?: string[]
+  /** "native" (or empty) is the dmsx writer, "client" runs mysqldump. */
+  dumpTool?: string
+  /** Tables one MySQL dump reads at once. 0 is the default. */
+  parallel?: number
   maxBackupSizeMb?: number
   maxTotalSizeMb?: number
   maxFailedTries?: number
@@ -187,6 +191,12 @@ export type RestoreRun = {
   status: string
   error?: string
   report?: string
+  /** True when the dump went from storage to the tool without a local copy. */
+  streamed?: boolean
+  /** Bytes staged locally for a restore that needed a seekable archive. */
+  stagedBytes?: number
+  /** Where the archive was staged; it is removed before the restore returns. */
+  stagingDir?: string
   startedAt?: string
   finishedAt?: string
 }

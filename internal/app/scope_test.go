@@ -234,7 +234,7 @@ func TestRunManifestNamesEveryDatabase(t *testing.T) {
 		},
 	}
 	manifest := buildRunManifest(BackupConfig{ID: "cfg-1", DatabaseID: "db-1", Encrypted: true},
-		Database{ID: "db-1", Name: "shop", Engine: "mysql"}, run)
+		Database{ID: "db-1", Name: "shop", Engine: "mysql"}, run, nil)
 	body, err := json.Marshal(manifest)
 	if err != nil {
 		t.Fatal(err)

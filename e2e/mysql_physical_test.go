@@ -9,20 +9,45 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 )
 
 const (
-	// The port the container publishes for the host machine.
-	physicalMySQLPort = 13307
 	// The port the server listens on inside the container. A connection with
 	// SSH set is made from that host's side, so this is the pair dmsx records.
 	physicalServerPort = 3306
-	physicalSSHPort    = 2222
-	physicalProject    = "dmsx-e2e-physical"
 )
+
+// physicalMySQLPort is the host port the physical container publishes. It is
+// separate from the MariaDB default (13307), and the environment can move it
+// so two suites do not fight over the same host port.
+func physicalMySQLPort() int {
+	if text := os.Getenv("DMSX_E2E_PHYSICAL_MYSQL_PORT"); text != "" {
+		if port, err := strconv.Atoi(text); err == nil && port > 0 {
+			return port
+		}
+	}
+	return 13308
+}
+
+func physicalSSHPort() int {
+	if text := os.Getenv("DMSX_E2E_PHYSICAL_SSH_PORT"); text != "" {
+		if port, err := strconv.Atoi(text); err == nil && port > 0 {
+			return port
+		}
+	}
+	return 2222
+}
+
+func physicalProject() string {
+	if name := os.Getenv("DMSX_E2E_PHYSICAL_PROJECT"); name != "" {
+		return name
+	}
+	return "dmsx-e2e-physical"
+}
 
 // TestMySQLPhysicalBackupAndRestore backs the whole instance up through
 // xtrabackup on the database host, restores that stream into a second data
@@ -30,7 +55,7 @@ const (
 // table's row count and checksum with the instance the backup came from.
 func TestMySQLPhysicalBackupAndRestore(t *testing.T) {
 	key, scratch := startPhysicalStack(t)
-	ssh := map[string]any{"host": "127.0.0.1", "port": physicalSSHPort, "user": "root", "key": key}
+	ssh := map[string]any{"host": "127.0.0.1", "port": physicalSSHPort(), "user": "root", "key": key}
 
 	// Two databases, so the run has to be one instance-wide stream and the
 	// check has to read tables outside the connection's own database.
@@ -168,7 +193,7 @@ func TestMySQLPhysicalBackupAndRestore(t *testing.T) {
 		t.Fatalf("logical codec is %v, want mysql-sql", logicalDone["codec"])
 	}
 	copyRun := postJSON(t, "/api/backups/runs/"+logicalDone["id"].(string)+"/restore", map[string]any{
-		"host": "127.0.0.1", "port": physicalMySQLPort, "username": "root", "password": "dmsx-e2e",
+		"host": "127.0.0.1", "port": physicalMySQLPort(), "username": "root", "password": "dmsx-e2e",
 		"database": "shop_copy", "verify": true,
 	})
 	copyDone := waitRestore(t, copyRun["id"].(string))
@@ -298,7 +323,7 @@ func freePort(t *testing.T) int {
 
 func physicalCompose(args ...string) error {
 	cmd := exec.Command("docker", append([]string{
-		"compose", "-f", "docker-compose.physical.yml", "-p", physicalProject,
+		"compose", "-f", "docker-compose.physical.yml", "-p", physicalProject(),
 	}, args...)...)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	return cmd.Run()
@@ -320,7 +345,7 @@ func physicalSQL(t *testing.T, database, query string) {
 
 func physicalScalar(t *testing.T, query string) string {
 	t.Helper()
-	cmd := exec.Command("docker", "compose", "-f", "docker-compose.physical.yml", "-p", physicalProject,
+	cmd := exec.Command("docker", "compose", "-f", "docker-compose.physical.yml", "-p", physicalProject(),
 		"exec", "-T", "mysql-physical", "mysql", "-uroot", "-pdmsx-e2e", "-N", "-B", "-e", query)
 	out, err := cmd.Output()
 	if err != nil {

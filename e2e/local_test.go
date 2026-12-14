@@ -111,9 +111,10 @@ func startDMSX(t *testing.T, data string, env ...string) *server {
 	if err := os.MkdirAll(tmp, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	addr := serverAddr(t)
 	cmd := exec.Command(bin)
 	cmd.Env = mergedEnv(append([]string{
-		"DMSX_ADDR=127.0.0.1:18080",
+		"DMSX_ADDR=" + addr,
 		"DMSX_DATA=" + data,
 		// A helper that falls back to the system temp directory would write
 		// here instead, and the test would see it.
@@ -133,7 +134,7 @@ func startDMSX(t *testing.T, data string, env ...string) *server {
 			t.Logf("server log:\n%s", log.String())
 		}
 	})
-	waitHealthy(t, "http://127.0.0.1:18080/api/health")
+	waitHealthy(t, baseURL+"/api/health")
 	sessionCookie = ""
 	signIn(t)
 	return s

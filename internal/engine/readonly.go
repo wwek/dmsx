@@ -63,26 +63,39 @@ func newBackupUser() (BackupUser, error) {
 	return BackupUser{Username: "dmsx_ro_" + hex.EncodeToString(suffix[:]), Password: string(password)}, nil
 }
 
+// mysqlBackupUserStatements is the login a logical backup runs as. TRIGGER and
+// EVENT are what SHOW CREATE TRIGGER and SHOW CREATE EVENT need.
+//
+// RELOAD and REPLICATION CLIENT are granted on *.* and not on the database:
+// they are global privileges, and a GRANT that names both a database scope and
+// a global privilege is refused (1221). RELOAD is what lets a run hold FLUSH
+// TABLES WITH READ LOCK for one instant across the databases; without it each
+// database is read from its own read view and the manifest says so.
+// REPLICATION CLIENT reads the binary log position.
+func mysqlBackupUserStatements(username, password, database string) []string {
+	return []string{
+		fmt.Sprintf("CREATE USER '%s'@'%%' IDENTIFIED BY '%s'", username, password),
+		fmt.Sprintf("GRANT SELECT, SHOW VIEW, LOCK TABLES, TRIGGER, EVENT ON %s.* TO '%s'@'%%'",
+			quoteMySQLIdent(database), username),
+		fmt.Sprintf("GRANT RELOAD, REPLICATION CLIENT ON *.* TO '%s'@'%%'", username),
+	}
+}
+
 func createMySQLUser(ctx context.Context, src Source, user BackupUser) error {
 	if strings.ContainsAny(src.Database, "`'\\") {
 		return fmt.Errorf("database name must be a plain identifier")
 	}
-	bin := "mysql"
-	maria := src.Engine == MariaDB
-	if maria {
-		bin = "mariadb"
-	}
-	cnf, err := writeMyCNF(src, maria)
+	session, err := openMySQLSession(ctx, src)
 	if err != nil {
 		return err
 	}
-	defer cnf.remove()
-	statements := fmt.Sprintf("CREATE USER '%s'@'%%' IDENTIFIED BY '%s';\n"+
-		"GRANT SELECT, SHOW VIEW, LOCK TABLES, TRIGGER, EVENT ON `%s`.* TO '%s'@'%%';\n"+
-		"FLUSH PRIVILEGES;\n",
-		user.Username, user.Password, src.Database, user.Username)
-	args := append([]string{cnf.arg()}, myClientArgs(ctx, bin, maria)...)
-	return run(ctx, bin, args, nil, strings.NewReader(statements), io.Discard)
+	defer session.Close()
+	for _, statement := range mysqlBackupUserStatements(user.Username, user.Password, src.Database) {
+		if err := session.Exec(ctx, statement); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func createPostgresRole(ctx context.Context, src Source, user BackupUser, replication bool) error {

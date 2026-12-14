@@ -152,7 +152,16 @@ func TestMySQLMultiDatabaseScope(t *testing.T) {
 	var parsed struct {
 		RunID       string `json:"runId"`
 		Consistency string `json:"consistency"`
-		Databases   []struct {
+		Snapshot    *struct {
+			Lock       string `json:"lock"`
+			Consistent bool   `json:"consistent"`
+			Position   struct {
+				File   string `json:"file"`
+				Offset int64  `json:"offset"`
+				GTID   string `json:"gtid"`
+			} `json:"position"`
+		} `json:"snapshot"`
+		Databases []struct {
 			Database string `json:"database"`
 			Key      string `json:"key"`
 			Bytes    int64  `json:"bytes"`
@@ -174,8 +183,16 @@ func TestMySQLMultiDatabaseScope(t *testing.T) {
 	if parsed.RunID != multiRun["id"].(string) || len(parsed.Databases) != 3 {
 		t.Fatalf("manifest %+v", parsed)
 	}
-	if !strings.Contains(parsed.Consistency, "own snapshot") {
+	// One run is one read view: the databases were not read one after the
+	// other, and the manifest says which position they were read at.
+	if !strings.Contains(parsed.Consistency, "one read view") {
 		t.Fatalf("manifest consistency %q", parsed.Consistency)
+	}
+	if parsed.Snapshot == nil || !parsed.Snapshot.Consistent || parsed.Snapshot.Position.File == "" {
+		t.Fatalf("manifest snapshot %+v", parsed.Snapshot)
+	}
+	if parsed.Snapshot.Position.Offset <= 0 || parsed.Snapshot.Position.GTID == "" {
+		t.Fatalf("manifest snapshot position %+v", parsed.Snapshot.Position)
 	}
 	for _, entry := range parsed.Databases {
 		if entry.Key == "" || entry.Bytes <= 0 || len(entry.SHA256) != 64 {

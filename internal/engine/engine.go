@@ -44,6 +44,15 @@ type Source struct {
 	// Restore is where a MySQL physical backup is unpacked. It is not a
 	// database name: a physical backup is the whole instance.
 	Restore *PhysicalRestore
+	// Snapshot is a read view a caller opened for several databases. Dump
+	// reads through it and leaves it open; nil means Dump opens its own.
+	Snapshot *MySQLSnapshot
+	// DumpMode picks the MySQL writer. The empty string and "native" are the
+	// writer in this package; "client" runs mysqldump or mariadb-dump.
+	DumpMode string
+	// Verify makes a restore check the rows and the digest the dump recorded
+	// for each table against the table it restored.
+	Verify bool
 }
 
 // PhysicalRestore is the data directory a MySQL physical backup is restored
@@ -72,6 +81,13 @@ func (s Source) PhysicalTarget() (PhysicalRestore, error) {
 	return target, nil
 }
 
+// The two MySQL writers. The client writer stays for one release: it runs the
+// dump tools dmsx used before it wrote a dump of its own.
+const (
+	DumpNative = "native"
+	DumpClient = "client"
+)
+
 type Format struct {
 	Name               string
 	Extension          string
@@ -95,12 +111,12 @@ func Dump(ctx context.Context, src Source, output io.Writer) (Format, error) {
 		if src.Physical {
 			return dumpMySQLPhysical(ctx, src, output)
 		}
-		return dumpMySQL(ctx, src, output, false)
+		return dumpMySQLByMode(ctx, src, output, false)
 	case MariaDB:
 		if src.Physical {
 			return Format{}, fmt.Errorf("MariaDB physical backup uses mariabackup, which dmsx does not run yet; back MariaDB up with a logical dump")
 		}
-		return dumpMySQL(ctx, src, output, true)
+		return dumpMySQLByMode(ctx, src, output, true)
 	case PostgreSQL:
 		if src.Physical {
 			return dumpPostgresPhysical(ctx, src, output)
@@ -129,37 +145,77 @@ type RestoreStats struct {
 	StagingDir string
 }
 
-func Restore(ctx context.Context, src Source, format Format, open OpenStream) (RestoreStats, error) {
+// RestoreReport is what a restore can prove about the database it wrote. A
+// restore through a client tool reports nothing and the caller falls back to
+// its own probe.
+type RestoreReport struct {
+	Tables int    `json:"tables"`
+	Rows   int64  `json:"rows"`
+	Digest string `json:"digest,omitempty"` // ok | mismatch | unchecked
+	Detail string `json:"detail,omitempty"`
+}
+
+func (r RestoreReport) Empty() bool { return r.Tables == 0 && r.Rows == 0 && r.Digest == "" }
+
+func Restore(ctx context.Context, src Source, format Format, open OpenStream) (RestoreStats, RestoreReport, error) {
 	switch format.Name {
+	case "mysql-native", "mariadb-native":
+		body, err := open()
+		if err != nil {
+			return RestoreStats{}, RestoreReport{}, err
+		}
+		defer body.Close()
+		report, err := restoreMySQLNative(ctx, src, body)
+		return RestoreStats{Streamed: true}, report, err
 	case "mysql-sql", "mariadb-sql":
 		body, err := open()
 		if err != nil {
-			return RestoreStats{}, err
+			return RestoreStats{}, RestoreReport{}, err
 		}
 		defer body.Close()
-		return RestoreStats{Streamed: true}, restoreMySQL(ctx, src, body, format.Name == "mariadb-sql")
+		return RestoreStats{Streamed: true}, RestoreReport{}, restoreMySQL(ctx, src, body, format.Name == "mariadb-sql")
 	case "pg-custom":
-		return restorePostgres(ctx, src, open)
+		stats, err := restorePostgres(ctx, src, open)
+		return stats, RestoreReport{}, err
 	case "mongo-archive":
 		body, err := open()
 		if err != nil {
-			return RestoreStats{}, err
+			return RestoreStats{}, RestoreReport{}, err
 		}
 		defer body.Close()
-		return RestoreStats{Streamed: true}, restoreMongo(ctx, src, body)
+		return RestoreStats{Streamed: true}, RestoreReport{}, restoreMongo(ctx, src, body)
 	case MySQLPhysicalFormat:
 		// Unpacking is only the first half. The copy has to be prepared and,
 		// to be read back, started; the caller runs those steps so it can
 		// check the rows through a connection of its own.
 		body, err := open()
 		if err != nil {
-			return RestoreStats{}, err
+			return RestoreStats{}, RestoreReport{}, err
 		}
 		defer body.Close()
-		return RestoreStats{Streamed: true}, UnpackMySQLPhysical(ctx, src, body)
+		return RestoreStats{Streamed: true}, RestoreReport{}, UnpackMySQLPhysical(ctx, src, body)
 	default:
-		return RestoreStats{}, fmt.Errorf("format %q is restored by downloading the stream, not by piping it back", format.Name)
+		return RestoreStats{}, RestoreReport{}, fmt.Errorf("format %q is restored by downloading the stream, not by piping it back", format.Name)
 	}
+}
+
+// CompressedInPipeline reports whether a codec's bytes are zstd compressed by
+// the backup pipeline rather than by the tool that wrote them.
+func CompressedInPipeline(codec string) bool {
+	switch codec {
+	case "mysql-sql", "mariadb-sql", "mysql-native", "mariadb-native", MySQLPhysicalFormat:
+		return true
+	}
+	return false
+}
+
+// dumpMySQLByMode picks the writer. dmsx writes its own dump unless the plan
+// asks for the client tools.
+func dumpMySQLByMode(ctx context.Context, src Source, output io.Writer, maria bool) (Format, error) {
+	if src.DumpMode == DumpClient {
+		return dumpMySQL(ctx, src, output, maria)
+	}
+	return dumpMySQLNative(ctx, src, output, maria)
 }
 
 func run(ctx context.Context, bin string, args []string, env []string, stdin io.Reader, stdout io.Writer) error {
