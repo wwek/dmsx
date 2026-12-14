@@ -285,12 +285,17 @@ func TestMySQLOnlineDDLCutoverOnLargeTable(t *testing.T) {
 
 	run := postJSON(t, "/api/ddl/runs", map[string]any{
 		"databaseId": database["id"],
-		"statement":  "ALTER TABLE ddl_big ADD COLUMN extra varchar(32)",
+		"statement":  "ALTER TABLE ddl_big MODIFY COLUMN created_at DATETIME(3) NOT NULL",
 		"tool":       "gh-ost",
 		"chunkSize":  1000,
 		"execute":    true,
 	})
-	finished := waitDDL(t, run["id"].(string))
+	id := run["id"].(string)
+	// The copy has to finish before anything is swapped: the run waits for the
+	// operator, which is what this test releases.
+	waitPhase(t, id, "awaiting_cutover", 180*time.Second)
+	postOK(t, "/api/ddl/runs/"+id+"/cutover", nil)
+	finished := waitDDL(t, id)
 	if finished["status"] != "success" {
 		t.Fatalf("ddl %+v", finished)
 	}
@@ -300,8 +305,8 @@ func TestMySQLOnlineDDLCutoverOnLargeTable(t *testing.T) {
 	if copied, _ := finished["copied"].(float64); copied < 120000 {
 		t.Fatalf("gh-ost copied %v of 120000 rows: %+v", finished["copied"], finished)
 	}
-	if column := mysqlScalar(t, "SELECT COUNT(*) FROM information_schema.columns WHERE table_schema='shop' AND table_name='ddl_big' AND column_name='extra'"); column != "1" {
-		t.Fatal("the new column is missing after the cut-over")
+	if definition := strings.ToLower(mysqlScalar(t, "SHOW CREATE TABLE shop.ddl_big")); !strings.Contains(definition, "datetime(3)") {
+		t.Fatalf("the new definition is missing after the cut-over:\n%s", definition)
 	}
 	if rows := mysqlScalar(t, "SELECT COUNT(*) FROM shop.ddl_big"); rows != "120000" {
 		t.Fatalf("rows after the cut-over %s", rows)
@@ -311,6 +316,9 @@ func TestMySQLOnlineDDLCutoverOnLargeTable(t *testing.T) {
 	}
 	if ghost := mysqlScalar(t, "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='shop' AND table_name='_ddl_big_gho'"); ghost != "0" {
 		t.Fatal("the ghost table was left behind")
+	}
+	if old := mysqlScalar(t, "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='shop' AND table_name='_ddl_big_del'"); old != "1" {
+		t.Fatal("the old table was not kept as the material a rollback needs")
 	}
 }
 
@@ -664,7 +672,7 @@ func waitDDL(t *testing.T, id string) map[string]any {
 	deadline := time.Now().Add(180 * time.Second)
 	for time.Now().Before(deadline) {
 		for _, row := range getArray(t, "/api/ddl/runs") {
-			if row["id"] == id && row["status"] != "running" {
+			if row["id"] == id && row["status"] != "running" && row["status"] != "queued" {
 				return row
 			}
 		}
@@ -748,7 +756,7 @@ func waitRun(t *testing.T, id string) map[string]any {
 	deadline := time.Now().Add(90 * time.Second)
 	for time.Now().Before(deadline) {
 		for _, row := range getArray(t, "/api/backups/runs") {
-			if row["id"] == id && row["status"] != "running" {
+			if row["id"] == id && row["status"] != "running" && row["status"] != "queued" {
 				return row
 			}
 		}
@@ -763,7 +771,7 @@ func waitArchive(t *testing.T, id string) map[string]any {
 	deadline := time.Now().Add(60 * time.Second)
 	for time.Now().Before(deadline) {
 		for _, row := range getArray(t, "/api/archive/jobs") {
-			if row["id"] == id && row["status"] != "running" {
+			if row["id"] == id && row["status"] != "running" && row["status"] != "queued" {
 				return row
 			}
 		}

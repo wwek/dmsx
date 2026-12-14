@@ -17,7 +17,6 @@ import (
 	"dmsx/internal/coldquery"
 	"dmsx/internal/engine"
 	"dmsx/internal/notify"
-	"dmsx/internal/onlineddl"
 	"dmsx/internal/retention"
 	"dmsx/internal/sqlident"
 	"dmsx/internal/storage"
@@ -98,35 +97,83 @@ func (a *App) startBackup(ctx context.Context, configID string, forceFull bool) 
 	if err := a.repo.Get(ctx, kindConfig, configID, &cfg); err != nil {
 		return BackupRun{}, err
 	}
+	db, err := a.database(ctx, cfg.DatabaseID)
+	if err != nil {
+		return BackupRun{}, err
+	}
+	targets, err := backupTargets(cfg, db)
+	if err != nil {
+		return BackupRun{}, err
+	}
+	keys := backupLockKeys(db.ID, targets)
+	// A structure change that waits for its cut-over holds the database for as
+	// long as a person takes. Queueing a backup behind it would leave a run
+	// that looks stuck, and the dump would straddle the swap, so it is refused
+	// with the reason instead.
+	if blocker := a.locks.gateHolder(keys); blocker != "" {
+		return BackupRun{}, gateHeldError(strings.Join(targets, ", "), blocker)
+	}
 	run := BackupRun{
 		ID:         uuid.NewString(),
 		ConfigID:   cfg.ID,
 		DatabaseID: cfg.DatabaseID,
 		StorageID:  cfg.StorageID,
-		Status:     "running",
+		Status:     "queued",
 		Encrypted:  cfg.Encrypted,
 		ForceFull:  forceFull && cfg.Method == "physical",
-		StartedAt:  time.Now().UTC(),
+		QueuedAt:   time.Now().UTC(),
 	}
 	if err := a.repo.Put(ctx, kindRun, run.ID, run); err != nil {
 		return BackupRun{}, err
 	}
 	jobCtx, cancel := context.WithCancel(a.root)
 	a.track(run.ID, cancel)
-	go a.executeBackup(jobCtx, cfg, run)
+	go a.executeBackup(jobCtx, cfg, run, targets, db, cancel)
 	return run, nil
 }
 
-func (a *App) executeBackup(ctx context.Context, cfg BackupConfig, run BackupRun) {
+// backupLockKeys are the lanes one run needs: every database its dump reads.
+func backupLockKeys(instanceID string, targets []string) []string {
+	keys := make([]string, 0, len(targets))
+	for _, name := range targets {
+		keys = append(keys, lockKey(instanceID, name))
+	}
+	return keys
+}
+
+func (a *App) executeBackup(ctx context.Context, cfg BackupConfig, run BackupRun, targets []string, db Database, cancel context.CancelFunc) {
 	defer a.untrack(run.ID)
+	// The run waits here until every database it reads is free. A backup is the
+	// one task a structure change may cancel, so the lane keeps its cancel
+	// function.
+	lease, leaseErr := a.locks.acquire(ctx, backupLockKeys(db.ID, targets), lockTask{
+		ID: run.ID, Kind: taskBackup, ParallelReads: cfg.AllowParallelReads,
+	}, true, cancel)
+	if leaseErr != nil {
+		now := time.Now().UTC()
+		run.FinishedAt = &now
+		run.Status = "failed"
+		run.Error = leaseErr.Error()
+		if ctx.Err() != nil {
+			run.Error = "cancelled"
+		}
+		_ = a.repo.Put(context.WithoutCancel(ctx), kindRun, run.ID, run)
+		return
+	}
+	defer lease.Release()
+	now := time.Now().UTC()
+	run.Status = "running"
+	run.StartedAt = now
+	run.Parallel = lease.parallel()
+	_ = a.repo.Put(context.WithoutCancel(ctx), kindRun, run.ID, run)
 	err := a.backupOnce(ctx, &cfg, &run)
 	if err != nil && cfg.Method == "physical" && cfg.PhysicalCodec == "" && strings.Contains(err.Error(), "does not support compression") {
 		cfg.PhysicalCodec = "gzip"
 		run.FileName = ""
 		err = a.backupOnce(ctx, &cfg, &run)
 	}
-	now := time.Now().UTC()
-	run.FinishedAt = &now
+	finished := time.Now().UTC()
+	run.FinishedAt = &finished
 	cancelled := ctx.Err() != nil
 	if err != nil {
 		run.Status = "failed"
@@ -141,7 +188,7 @@ func (a *App) executeBackup(ctx context.Context, cfg BackupConfig, run BackupRun
 		run.Error = ""
 		cfg.FailCount = 0
 	}
-	cfg.LastRunAt = &now
+	cfg.LastRunAt = &finished
 	// The finished run is written before retention reads the runs, so this run
 	// counts as one of the copies that stay. Otherwise a count of two would
 	// keep two earlier runs and this one as well.
@@ -267,6 +314,10 @@ func (a *App) backupOnce(ctx context.Context, cfg *BackupConfig, run *BackupRun)
 		// up but may not read the binary log records the error and the backup
 		// still runs.
 		start := engine.ReadSnapshotPosition(ctx, one)
+		// The digest names the structure this object was read with. The lane
+		// keeps a structure change out for the whole run, so the digest cannot
+		// change under the dump.
+		digest := engine.ReadSchemaDigest(ctx, one)
 		result, dumpErr := backup.Run(ctx, one, cfg.Encrypted, a.master, fileID, store, key, cfg.MaxBackupSizeMB<<20, func(n int64) {
 			run.Bytes = written + n
 			_ = a.repo.Put(context.WithoutCancel(ctx), kindRun, run.ID, *run)
@@ -288,6 +339,7 @@ func (a *App) backupOnce(ctx context.Context, cfg *BackupConfig, run *BackupRun)
 			Codec:    result.Format.Name,
 			Start:    &start,
 			End:      &end,
+			Schema:   &digest,
 		})
 		writtenKeys = append(writtenKeys, key)
 		written += result.Bytes
@@ -358,6 +410,7 @@ func buildRunManifest(cfg BackupConfig, db Database, run BackupRun) RunManifest 
 			Codec:    obj.Codec,
 			Start:    obj.Start,
 			End:      obj.End,
+			Schema:   obj.Schema,
 		})
 	}
 	return manifest
@@ -616,8 +669,11 @@ func (a *App) StartArchive(ctx context.Context, in ArchiveJob) (ArchiveJob, erro
 		in.PauseMS = 200
 	}
 	in.ID = uuid.NewString()
-	in.Status = "running"
-	in.StartedAt = time.Now().UTC()
+	// The job starts queued: it reads and deletes rows of one database, so the
+	// lane decides when it may begin.
+	queued := time.Now().UTC()
+	in.Status = "queued"
+	in.QueuedAt = &queued
 	if err := a.repo.Put(ctx, kindArchive, in.ID, in); err != nil {
 		return ArchiveJob{}, err
 	}
@@ -634,7 +690,7 @@ func (a *App) StartArchive(ctx context.Context, in ArchiveJob) (ArchiveJob, erro
 
 func (a *App) executeArchive(ctx context.Context, job ArchiveJob) {
 	defer a.untrack(job.ID)
-	err := a.archiveOnce(ctx, &job)
+	err := a.archiveInLane(ctx, &job)
 	now := time.Now().UTC()
 	job.FinishedAt = &now
 	if err != nil {
@@ -655,6 +711,29 @@ func (a *App) executeArchive(ctx context.Context, job ArchiveJob) {
 		}
 	}
 	a.notifyArchive(job)
+}
+
+// archiveInLane takes the database's lane before the job reads a single row, so
+// an archive never deletes rows of a database a backup or a structure change
+// holds. An archive cannot be preempted: it deletes as it goes, and stopping it
+// halfway would leave a half-archived table.
+func (a *App) archiveInLane(ctx context.Context, job *ArchiveJob) error {
+	db, err := a.database(ctx, job.DatabaseID)
+	if err != nil {
+		return err
+	}
+	lease, err := a.locks.acquire(ctx, []string{lockKey(db.ID, db.Database)}, lockTask{
+		ID: job.ID, Kind: taskArchive, Table: job.Table,
+	}, false, nil)
+	if err != nil {
+		return err
+	}
+	defer lease.Release()
+	job.Status = "running"
+	job.StartedAt = time.Now().UTC()
+	job.WaitedFor = lease.blockedBy
+	_ = a.repo.Put(context.WithoutCancel(ctx), kindArchive, job.ID, *job)
+	return a.archiveOnce(ctx, job)
 }
 
 func (a *App) notifyArchive(job ArchiveJob) {
@@ -949,147 +1028,6 @@ func (a *App) ColdQuery(ctx context.Context, in ColdRequest) ([]coldquery.Row, e
 	return coldquery.Query(ctx, req)
 }
 
-func (a *App) StartDDL(ctx context.Context, in DDLRun) (DDLRun, error) {
-	db, err := a.database(ctx, in.DatabaseID)
-	if err != nil {
-		return DDLRun{}, err
-	}
-	if db.Engine != engine.MySQL && db.Engine != engine.MariaDB {
-		return DDLRun{}, fmt.Errorf("online DDL runs against MySQL or MariaDB")
-	}
-	database, table, body, err := onlineddl.ParseAlter(in.Statement)
-	if err != nil {
-		return DDLRun{}, err
-	}
-	if database == "" {
-		database = db.Database
-	}
-	in.Table = table
-	in.Alter = body
-	in.Statement = strings.TrimSpace(in.Statement)
-	if in.Tool == "" {
-		in.Tool = "gh-ost"
-	}
-	if in.ChunkSize <= 0 {
-		in.ChunkSize = 1000
-	}
-	in.ID = uuid.NewString()
-	in.Status = "running"
-	in.StartedAt = time.Now().UTC()
-	if err := a.repo.Put(ctx, kindDDL, in.ID, in); err != nil {
-		return DDLRun{}, err
-	}
-	mode := "dry run"
-	if in.Execute {
-		mode = "execute"
-	}
-	a.Audit(ctx, "ddl.start", fmt.Sprintf("%s via %s (%s): %s", db.Name, in.Tool, mode, in.Statement))
-	jobCtx, cancel := context.WithCancel(a.root)
-	a.track(in.ID, cancel)
-	go a.executeDDL(jobCtx, db, in, database)
-	return in, nil
-}
-
-func (a *App) executeDDL(ctx context.Context, db Database, run DDLRun, database string) {
-	defer a.untrack(run.ID)
-	host, port := db.Host, db.Port
-	var release func()
-	if db.SSH != nil && db.SSH.Host != "" {
-		tunnelCtx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		addr, err := dialSSH(tunnelCtx, *db.SSH, db.Host, db.Port)
-		if err != nil {
-			a.finishDDL(ctx, run, err)
-			return
-		}
-		host, port, err = splitAddr(addr)
-		if err != nil {
-			a.finishDDL(ctx, run, err)
-			return
-		}
-		release = cancel
-		_ = release
-	}
-	var log strings.Builder
-	var lastPersist time.Time
-	err := onlineddl.Run(ctx, onlineddl.Request{
-		Host: host, Port: port, User: db.Username, Password: db.Password,
-		Database: database, Statement: run.Statement, Tool: run.Tool,
-		Execute: run.Execute, ChunkSize: run.ChunkSize,
-		SkipPortValidation: portIsTranslated(ctx, db, host, port),
-	}, func(line string) {
-		if log.Len() < 64<<10 {
-			log.WriteString(line)
-			log.WriteByte('\n')
-		}
-		run.Log = log.String()
-		event := map[string]any{"kind": "log", "line": line}
-		if progress, ok := onlineddl.ParseLine(line); ok {
-			run.Copied = progress.Copied
-			run.Total = progress.Total
-			run.Percent = progress.Percent
-			run.ETA = progress.ETA
-			event = map[string]any{"kind": "progress", "line": line, "progress": progress}
-		}
-		payload, _ := json.Marshal(event)
-		a.hub.Publish(run.ID, payload)
-		now := time.Now()
-		if now.Sub(lastPersist) < 2*time.Second {
-			return
-		}
-		lastPersist = now
-		_ = a.repo.Put(context.WithoutCancel(ctx), kindDDL, run.ID, run)
-	})
-	a.finishDDL(ctx, run, err)
-}
-
-// portIsTranslated reports whether the port dmsx connects on is not the port
-// the server reports. A port mapping, a proxy or a tunnel always translates
-// it, and gh-ost refuses to start on that difference.
-func portIsTranslated(ctx context.Context, db Database, host string, port int) bool {
-	serverPort, err := engine.ServerPort(ctx, engine.Source{
-		Engine: db.Engine, Host: host, Port: port,
-		User: db.Username, Password: db.Password, Database: db.Database,
-	})
-	if err != nil {
-		return false
-	}
-	return serverPort != port
-}
-
-func (a *App) finishDDL(ctx context.Context, run DDLRun, err error) {
-	now := time.Now().UTC()
-	run.FinishedAt = &now
-	status := "success"
-	if err != nil {
-		status = "failed"
-		if ctx.Err() != nil {
-			run.Error = "cancelled"
-		} else {
-			run.Error = err.Error()
-		}
-	}
-	run.Status = status
-	_ = a.repo.Put(context.WithoutCancel(ctx), kindDDL, run.ID, run)
-	payload, _ := json.Marshal(map[string]any{"kind": "done", "status": status, "error": run.Error})
-	a.hub.Publish(run.ID, payload)
-	a.notifyDDL(run)
-}
-
-func (a *App) notifyDDL(run DDLRun) {
-	name := a.databaseName(context.Background(), run.DatabaseID)
-	text := fmt.Sprintf("语句 %s\n工具 %s", run.Statement, run.Tool)
-	if run.Percent > 0 {
-		text += fmt.Sprintf("\n进度 %.1f%%", run.Percent)
-	}
-	if run.Status == "success" {
-		a.notify(run.DatabaseID, notify.Message{Event: notify.EventDDLSuccess, Heading: "结构变更成功：" + name, Text: text})
-		return
-	}
-	text += "\n错误：" + clipText(run.Error, 1500)
-	a.notify(run.DatabaseID, notify.Message{Event: notify.EventDDLFailed, Heading: "结构变更失败：" + name, Text: text})
-}
-
 func (a *App) ListDDL(ctx context.Context) ([]DDLRun, error) {
 	var rows []DDLRun
 	if err := a.repo.List(ctx, kindDDL, &rows); err != nil {
@@ -1311,7 +1249,9 @@ func (a *App) schedulePass(ctx context.Context) {
 	runs, _ := a.ListRuns(ctx)
 	running := map[string]bool{}
 	for _, run := range runs {
-		if run.Status == "running" {
+		// A run that is queued for its database's lane is in flight as well;
+		// starting a second one for the same plan would queue twice.
+		if run.Status == "running" || run.Status == "queued" {
 			running[run.ConfigID] = true
 		}
 	}

@@ -31,6 +31,13 @@ type App struct {
 	mu      sync.Mutex
 	cancels map[string]context.CancelFunc
 
+	// locks serializes the tasks that touch one database of one instance.
+	locks *lockSet
+	// ddlSessions holds the runs that may be waiting for a cut-over, so the
+	// API can answer one.
+	ddlMu       sync.Mutex
+	ddlSessions map[string]*ddlSession
+
 	// healthMu serializes read-modify-write of database rows and probe state.
 	healthMu sync.Mutex
 }
@@ -54,14 +61,16 @@ func Open(dataDir string) (*App, error) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	application := &App{
-		repo:    repoStore,
-		box:     box,
-		master:  strings.TrimSpace(string(raw)),
-		dataDir: dataDir,
-		root:    ctx,
-		cancel:  cancel,
-		hub:     newHub(),
-		cancels: map[string]context.CancelFunc{},
+		repo:        repoStore,
+		box:         box,
+		master:      strings.TrimSpace(string(raw)),
+		dataDir:     dataDir,
+		root:        ctx,
+		cancel:      cancel,
+		hub:         newHub(),
+		cancels:     map[string]context.CancelFunc{},
+		locks:       newLockSet(),
+		ddlSessions: map[string]*ddlSession{},
 	}
 	application.recoverInterrupted()
 	return application, nil
@@ -77,9 +86,15 @@ func (a *App) recoverInterrupted() {
 	var runs []BackupRun
 	_ = a.repo.List(context.Background(), kindRun, &runs)
 	for _, run := range runs {
-		if run.Status == "running" {
+		switch run.Status {
+		case "running":
 			run.Status = "failed"
 			run.Error = "dmsx stopped before the run finished"
+			run.FinishedAt = &now
+			_ = a.repo.Put(context.Background(), kindRun, run.ID, run)
+		case "queued":
+			run.Status = "failed"
+			run.Error = "dmsx stopped before this run started"
 			run.FinishedAt = &now
 			_ = a.repo.Put(context.Background(), kindRun, run.ID, run)
 		}
@@ -87,9 +102,15 @@ func (a *App) recoverInterrupted() {
 	var jobs []ArchiveJob
 	_ = a.repo.List(context.Background(), kindArchive, &jobs)
 	for _, job := range jobs {
-		if job.Status == "running" {
+		switch job.Status {
+		case "running":
 			job.Status = "failed"
 			job.Error = "dmsx stopped before the archive finished"
+			job.FinishedAt = &now
+			_ = a.repo.Put(context.Background(), kindArchive, job.ID, job)
+		case "queued":
+			job.Status = "failed"
+			job.Error = "dmsx stopped before this archive started"
 			job.FinishedAt = &now
 			_ = a.repo.Put(context.Background(), kindArchive, job.ID, job)
 		}
@@ -97,9 +118,17 @@ func (a *App) recoverInterrupted() {
 	var ddls []DDLRun
 	_ = a.repo.List(context.Background(), kindDDL, &ddls)
 	for _, run := range ddls {
-		if run.Status == "running" {
+		switch run.Status {
+		case "running":
 			run.Status = "failed"
 			run.Error = "dmsx stopped before the DDL finished"
+			run.FinishedAt = &now
+			_ = a.repo.Put(context.Background(), kindDDL, run.ID, run)
+		case "queued":
+			// The lane registry lives in this process, so a run that had not
+			// started is reported instead of being silently resumed.
+			run.Status = "failed"
+			run.Error = "dmsx stopped before this run started"
 			run.FinishedAt = &now
 			_ = a.repo.Put(context.Background(), kindDDL, run.ID, run)
 		}

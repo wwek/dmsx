@@ -111,6 +111,8 @@ export type BackupConfig = {
   physicalMode?: string
   physicalCodec?: string
   walEnabled?: boolean
+  /** Lets this plan's runs read a database beside another backup that also allows it. */
+  allowParallelReads?: boolean
 }
 
 export type SnapshotPosition = {
@@ -132,6 +134,13 @@ export type RunObject = {
   codec?: string
   start?: SnapshotPosition
   end?: SnapshotPosition
+  /** Digest of the structure the dump was read with. */
+  schema?: {
+    sha256?: string
+    tables?: number
+    readAt?: string
+    error?: string
+  }
 }
 
 export type BackupRun = {
@@ -159,6 +168,10 @@ export type BackupRun = {
   forceFull?: boolean
   systemId?: number
   manifestKey?: string
+  /** When the operator asked for the run; startedAt is when it got the database. */
+  queuedAt?: string
+  /** True when another backup shared this run's databases. */
+  parallel?: boolean
 }
 
 export type RestoreRun = {
@@ -213,6 +226,8 @@ export type ArchiveJob = {
   rowsArchived?: number
   rowsDeleted?: number
   error?: string
+  queuedAt?: string
+  waitedFor?: string
   startedAt?: string
   finishedAt?: string
 }
@@ -227,21 +242,50 @@ export type WalSegment = {
   uploadedAt?: string
 }
 
+export type DdlFastPath = {
+  algorithm?: string
+  applied?: boolean
+  rowVersions?: number
+  reason?: string
+  elapsed?: string
+}
+
 export type DdlRun = {
   id: string
   databaseId?: string
+  schema?: string
   table?: string
   statement?: string
   tool?: string
   execute?: boolean
   chunkSize?: number
+  preempt?: boolean
+  allowConcurrentTables?: boolean
+  cutoverTimeoutSeconds?: number
+  skipCutoverChecks?: boolean
+  replicaServerId?: number
   status: string
+  phase?: string
   copied?: number
   total?: number
   percent?: number
   eta?: string
   error?: string
   log?: string
+  fastPath?: DdlFastPath
+  ghostTable?: string
+  oldTable?: string
+  waitedFor?: string
+  gateRows?: number
+  gateChecksum?: string
+  swapRows?: number
+  swapChecksum?: string
+  cutoverReleasedAt?: string
+  panicked?: boolean
+  rollbackStatus?: string
+  rollbackError?: string
+  rolledBackAt?: string
+  queuedAt?: string
   startedAt?: string
   finishedAt?: string
 }

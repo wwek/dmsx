@@ -7,6 +7,7 @@ import (
 
 	"dmsx/internal/engine"
 	"dmsx/internal/healthcheck"
+	"dmsx/internal/onlineddl"
 	"dmsx/internal/retention"
 	"dmsx/internal/schedule"
 )
@@ -178,7 +179,11 @@ type BackupConfig struct {
 	ExcludeTables  []string          `json:"excludeTables"`
 	IncludeSchemas []string          `json:"includeSchemas"`
 	ExcludeData    []string          `json:"excludeTableData"`
-	PhysicalCodec  string            `json:"physicalCodec"`
+	// AllowParallelReads lets this plan's runs read their databases beside
+	// another backup that also allows it. A single reader per database is the
+	// default, and every run that shares one records it.
+	AllowParallelReads bool   `json:"allowParallelReads,omitempty"`
+	PhysicalCodec      string `json:"physicalCodec"`
 	// PhysicalMode is empty or "full" for full-only base backups. "full_incr"
 	// takes a full first, then PG 17+ incremental backups that need a parent
 	// backup_manifest sidecar.
@@ -234,6 +239,13 @@ type BackupRun struct {
 	ManifestKey  string `json:"manifestKey,omitempty"`
 	// ForceFull skips the incremental parent for one physical run.
 	ForceFull bool `json:"forceFull,omitempty"`
+
+	// QueuedAt is when the operator asked for this run. StartedAt is when the
+	// database's lane was granted, which is later when another task held it.
+	QueuedAt time.Time `json:"queuedAt,omitempty"`
+	// Parallel is set when this run shared its databases with another backup,
+	// which happens only when both plans allow it.
+	Parallel bool `json:"parallel,omitempty"`
 }
 
 // RunObject is one stored object of a backup run and the database it holds.
@@ -247,6 +259,10 @@ type RunObject struct {
 	// dump. The snapshot lies between them; neither one pins it exactly.
 	Start *engine.SnapshotPosition `json:"start,omitempty"`
 	End   *engine.SnapshotPosition `json:"end,omitempty"`
+	// Schema is the digest of the structure the dump was read with, and
+	// SchemaTables the number of tables in it. A run records it so a later
+	// reader can tell which version of the structure this object holds.
+	Schema *engine.SchemaDigest `json:"schema,omitempty"`
 }
 
 // RunManifest is the object that names every database of a run with more than
@@ -274,6 +290,7 @@ type ManifestDatabase struct {
 	Codec    string                   `json:"codec"`
 	Start    *engine.SnapshotPosition `json:"start,omitempty"`
 	End      *engine.SnapshotPosition `json:"end,omitempty"`
+	Schema   *engine.SchemaDigest     `json:"schema,omitempty"`
 }
 
 type RestoreTarget struct {
@@ -325,45 +342,110 @@ type ArchivePlan struct {
 }
 
 type ArchiveJob struct {
-	ID           string     `json:"id"`
-	PlanID       string     `json:"planId,omitempty"`
-	DatabaseID   string     `json:"databaseId"`
-	StorageID    string     `json:"storageId"`
-	Table        string     `json:"table"`
-	Where        string     `json:"where"`
-	Year         int        `json:"year"`
-	BatchSize    int        `json:"batchSize"`
-	PauseMS      int        `json:"pauseMs"`
-	DeleteAfter  bool       `json:"deleteAfter"`
-	Status       string     `json:"status"`
-	Phase        string     `json:"phase,omitempty"`
-	ObjectKey    string     `json:"objectKey"`
-	ObjectKeys   []string   `json:"objectKeys,omitempty"`
-	MD5          string     `json:"md5"`
-	RowsArchived int64      `json:"rowsArchived"`
-	RowsDeleted  int64      `json:"rowsDeleted"`
-	Error        string     `json:"error"`
-	Log          string     `json:"log"`
-	StartedAt    time.Time  `json:"startedAt"`
-	FinishedAt   *time.Time `json:"finishedAt,omitempty"`
+	ID           string   `json:"id"`
+	PlanID       string   `json:"planId,omitempty"`
+	DatabaseID   string   `json:"databaseId"`
+	StorageID    string   `json:"storageId"`
+	Table        string   `json:"table"`
+	Where        string   `json:"where"`
+	Year         int      `json:"year"`
+	BatchSize    int      `json:"batchSize"`
+	PauseMS      int      `json:"pauseMs"`
+	DeleteAfter  bool     `json:"deleteAfter"`
+	Status       string   `json:"status"`
+	Phase        string   `json:"phase,omitempty"`
+	ObjectKey    string   `json:"objectKey"`
+	ObjectKeys   []string `json:"objectKeys,omitempty"`
+	MD5          string   `json:"md5"`
+	RowsArchived int64    `json:"rowsArchived"`
+	RowsDeleted  int64    `json:"rowsDeleted"`
+	Error        string   `json:"error"`
+	Log          string   `json:"log"`
+	// QueuedAt is when the operator submitted the job; StartedAt is when the
+	// database's lane was granted, and WaitedFor names what it queued behind.
+	QueuedAt   *time.Time `json:"queuedAt,omitempty"`
+	WaitedFor  string     `json:"waitedFor,omitempty"`
+	StartedAt  time.Time  `json:"startedAt"`
+	FinishedAt *time.Time `json:"finishedAt,omitempty"`
 }
 
+// DDLRun is one structure change. Its phase says where it is, because "running"
+// covers everything from waiting for a lane to waiting for a human to release
+// the cut-over.
 type DDLRun struct {
-	ID         string     `json:"id"`
-	DatabaseID string     `json:"databaseId"`
-	Statement  string     `json:"statement"`
-	Table      string     `json:"table"`
-	Alter      string     `json:"alter"`
-	Tool       string     `json:"tool"`
-	Execute    bool       `json:"execute"`
-	ChunkSize  int        `json:"chunkSize"`
-	Status     string     `json:"status"`
-	Copied     int64      `json:"copied"`
-	Total      int64      `json:"total"`
-	Percent    float64    `json:"percent"`
-	ETA        string     `json:"eta"`
-	Error      string     `json:"error"`
-	Log        string     `json:"log"`
+	ID         string `json:"id"`
+	DatabaseID string `json:"databaseId"`
+	Statement  string `json:"statement"`
+	// Schema is the database the statement acts on: the one it names, or the
+	// connection's default when it names none.
+	Schema    string `json:"schema"`
+	Table     string `json:"table"`
+	Alter     string `json:"alter"`
+	Tool      string `json:"tool"`
+	Execute   bool   `json:"execute"`
+	ChunkSize int    `json:"chunkSize"`
+	// Preempt cancels a running backup on the same database instead of waiting
+	// for it. A backup is the only task that may be cancelled this way.
+	Preempt bool `json:"preempt,omitempty"`
+	// AllowConcurrentTables lets this run migrate beside another table's
+	// migration on the same database. Both runs must allow it.
+	AllowConcurrentTables bool `json:"allowConcurrentTables,omitempty"`
+	// CutoverTimeoutSeconds is how long a copied table waits for the operator
+	// before the run stops without swapping anything. 0 means the default.
+	CutoverTimeoutSeconds int `json:"cutoverTimeoutSeconds,omitempty"`
+	// SkipCutoverChecks turns off the row count and checksum comparison that
+	// the cut-over waits for. It is recorded on the run when it is set.
+	SkipCutoverChecks bool `json:"skipCutoverChecks,omitempty"`
+	// AllowUnattendedCutover is what an operator sets to run
+	// pt-online-schema-change to the end, because that tool swaps the tables on
+	// its own and cannot wait for a person.
+	AllowUnattendedCutover bool `json:"allowUnattendedCutover,omitempty"`
+	// ReplicaServerID is the binlog connection this run's tool opens.
+	ReplicaServerID uint32 `json:"replicaServerId,omitempty"`
+
+	Status  string  `json:"status"`
+	Phase   string  `json:"phase"`
+	Copied  int64   `json:"copied"`
+	Total   int64   `json:"total"`
+	Percent float64 `json:"percent"`
+	ETA     string  `json:"eta"`
+	Error   string  `json:"error"`
+	Log     string  `json:"log"`
+
+	// FastPath records the INSTANT or INPLACE attempt and why it did not apply.
+	FastPath *onlineddl.FastPath `json:"fastPath,omitempty"`
+	// GhostTable and OldTable are the tool's shadow and rollback tables.
+	GhostTable string `json:"ghostTable,omitempty"`
+	OldTable   string `json:"oldTable,omitempty"`
+	// WaitedFor names the task this run queued behind, when it did.
+	WaitedFor string `json:"waitedFor,omitempty"`
+	// GateRows and GateChecksum are the live table and the copy as the gate
+	// compared them: the row count and the checksum of the key columns, which
+	// is what the swap was allowed on. The key columns compare across the
+	// column type the change introduces; a checksum over every column would
+	// not, because the copy stores the new type.
+	GateRows      int64      `json:"gateRows,omitempty"`
+	GateChecksum  string     `json:"gateChecksum,omitempty"`
+	GateCheckedAt *time.Time `json:"gateCheckedAt,omitempty"`
+	// SwapRows and SwapChecksum are the table as the swap left it. A rollback
+	// returns the table to this state; rows written since make the numbers
+	// differ, and the rollback then refuses instead of dropping them.
+	SwapRows      int64      `json:"swapRows,omitempty"`
+	SwapChecksum  string     `json:"swapChecksum,omitempty"`
+	SwapCheckedAt *time.Time `json:"swapCheckedAt,omitempty"`
+	// CutoverReleasedAt is when the operator released the swap.
+	CutoverReleasedAt *time.Time `json:"cutoverReleasedAt,omitempty"`
+	// Panicked is set when the run was stopped without cleanup, which leaves
+	// the ghost table behind.
+	Panicked bool `json:"panicked,omitempty"`
+
+	RollbackStatus string     `json:"rollbackStatus,omitempty"`
+	RollbackError  string     `json:"rollbackError,omitempty"`
+	RolledBackAt   *time.Time `json:"rolledBackAt,omitempty"`
+
+	// QueuedAt is when the operator submitted the run; StartedAt is when the
+	// database's lane was granted.
+	QueuedAt   time.Time  `json:"queuedAt,omitempty"`
 	StartedAt  time.Time  `json:"startedAt"`
 	FinishedAt *time.Time `json:"finishedAt,omitempty"`
 }

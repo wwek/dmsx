@@ -305,6 +305,26 @@ export type Messages = {
     dryRun: string
     cutover: string
     finished: string
+    timeout: string
+    timeoutHint: string
+    preempt: string
+    concurrent: string
+    skipChecks: string
+    release: string
+    rollback: string
+    waited: string
+    fastPath: string
+    ghost: string
+    old: string
+    gate: string
+    phaseQueued: string
+    phaseChecking: string
+    phaseInstant: string
+    phaseCopying: string
+    phaseAwaiting: string
+    phaseCutover: string
+    phaseDone: string
+    phaseRolledBack: string
   }
   notifiers: {
     title: string

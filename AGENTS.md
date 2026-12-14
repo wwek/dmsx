@@ -14,6 +14,8 @@ The metadata repo is SQLite under `DMSX_DATA` (`internal/repo`). That is intenti
 
 Table archive and cold query stay on MySQL and MariaDB. S3 and Qiniu archives use the storage prefix for upload, MD5 reread, and cold query. Google Drive is refused for archive. Online DDL is `gh-ost` or `pt-online-schema-change`, and it cuts over only when the operator asks. Do not add new product behavior on those paths unless asked.
 
+Two things about online DDL hold regardless of how the code is arranged. The old table is the only material a rollback has, so no run drops it: `gh-ost` is invoked without `--initially-drop-old-table` and without `--revert`, which on 1.1.11 reports success without renaming anything and deletes the old table. And the cut-over gate compares the key columns, not `CHECKSUM TABLE`: the copy carries the column type the change introduces, so a checksum over the stored bytes differs by construction.
+
 ## Code
 
 - A backup byte does not get written to a staging file on the way to storage.

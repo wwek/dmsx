@@ -33,17 +33,18 @@ done
 	var overlapped int32
 	// The buffer is written without a lock, the way the caller writes it.
 	var log strings.Builder
-	err := Run(context.Background(), Request{
+	_, err := Run(context.Background(), Request{
 		Host: "127.0.0.1", Port: 3306, User: "root", Password: "secret",
 		Database: "shop", Statement: "ALTER TABLE orders ADD COLUMN extra varchar(32)",
-	}, func(line string) {
-		if atomic.AddInt32(&active, 1) > 1 {
-			atomic.StoreInt32(&overlapped, 1)
-		}
-		log.WriteString(line)
-		log.WriteByte('\n')
-		time.Sleep(50 * time.Microsecond)
-		atomic.AddInt32(&active, -1)
+		Hooks: Hooks{Line: func(line string) {
+			if atomic.AddInt32(&active, 1) > 1 {
+				atomic.StoreInt32(&overlapped, 1)
+			}
+			log.WriteString(line)
+			log.WriteByte('\n')
+			time.Sleep(50 * time.Microsecond)
+			atomic.AddInt32(&active, -1)
+		}},
 	})
 	if err != nil {
 		t.Fatal(err)

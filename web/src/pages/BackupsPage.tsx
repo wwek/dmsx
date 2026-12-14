@@ -447,7 +447,7 @@ export function BackupsPage({
                   {row.status}
                   {configName(row.configId) ? ` · ${configName(row.configId)}` : ''}
                 </strong>
-                <span className="muted">{when(row.startedAt)}</span>
+                <span className="muted">{when(row.status === 'queued' ? row.queuedAt : row.startedAt)}</span>
               </div>
               <span>
                 {row.fileName}{' '}

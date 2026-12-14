@@ -347,6 +347,24 @@ func registerAPI(r gin.IRoutes, application *app.App) {
 		}
 		c.JSON(http.StatusAccepted, row)
 	})
+	// cutover releases a copied table: the swap happens only after this call.
+	r.POST("/api/ddl/runs/:id/cutover", func(c *gin.Context) {
+		row, err := application.ReleaseCutover(c.Request.Context(), c.Param("id"))
+		respond(c, row, err)
+	})
+	// rollback swaps a cut-over table back to the version it had before.
+	r.POST("/api/ddl/runs/:id/rollback", func(c *gin.Context) {
+		row, err := application.RollbackDDL(c.Request.Context(), c.Param("id"))
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		c.JSON(http.StatusAccepted, row)
+	})
+	// locks names what holds a database and what is queued for it.
+	r.GET("/api/locks", func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"lanes": application.LockSnapshot()})
+	})
 	r.GET("/api/ddl/runs/:id/stream", func(c *gin.Context) {
 		conn, err := websocket.Accept(c.Writer, c.Request, &websocket.AcceptOptions{OriginPatterns: []string{"*"}})
 		if err != nil {

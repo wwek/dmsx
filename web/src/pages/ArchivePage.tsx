@@ -338,9 +338,14 @@ export function ArchivePage({ database, databases, storages, plans, archives, re
                 </span>
               </div>
               <span className="muted">
-                {when(row.startedAt)}
+                {when(row.status === 'queued' ? row.queuedAt : row.startedAt)}
                 {row.finishedAt ? ` · ${t.ddl.finished} ${when(row.finishedAt)}` : ''}
               </span>
+              {row.waitedFor ? (
+                <span className="muted">
+                  {t.ddl.waited} {row.waitedFor}
+                </span>
+              ) : null}
               <span className="muted">{row.objectKey}</span>
               {(row.objectKeys?.length || 0) > 1 ? (
                 <span className="muted">
