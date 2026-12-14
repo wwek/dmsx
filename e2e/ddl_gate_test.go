@@ -664,9 +664,10 @@ func TestMySQLTwoTablesMigrateTogether(t *testing.T) {
 			t.Fatalf("run %s: %+v", id, done)
 		}
 	}
-	if !strings.Contains(strings.ToUpper(mysqlScalar(t, "SHOW CREATE TABLE shop.pair_a")), "VARCHAR(160)") ||
-		!strings.Contains(strings.ToUpper(mysqlScalar(t, "SHOW CREATE TABLE shop.pair_b")), "VARCHAR(160)") {
-		t.Fatal("one of the two tables did not take its change")
+	for _, table := range []string{"pair_a", "pair_b"} {
+		if definition := strings.ToLower(mysqlScalar(t, "SHOW CREATE TABLE shop."+table)); !strings.Contains(definition, "datetime(3)") {
+			t.Fatalf("%s did not take its change:\n%s", table, definition)
+		}
 	}
 }
 
