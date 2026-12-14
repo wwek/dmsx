@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"time"
 
 	"golang.org/x/crypto/ssh"
 )
@@ -22,29 +21,7 @@ type Spec struct {
 }
 
 func Start(ctx context.Context, spec Spec, targetHost string, targetPort int) (string, error) {
-	if spec.Port == 0 {
-		spec.Port = 22
-	}
-	var auth []ssh.AuthMethod
-	if spec.Key != "" {
-		signer, err := ssh.ParsePrivateKey([]byte(spec.Key))
-		if err != nil {
-			return "", fmt.Errorf("ssh key: %w", err)
-		}
-		auth = append(auth, ssh.PublicKeys(signer))
-	}
-	if spec.Password != "" {
-		auth = append(auth, ssh.Password(spec.Password))
-	}
-	if len(auth) == 0 {
-		return "", fmt.Errorf("ssh password or key is required")
-	}
-	client, err := ssh.Dial("tcp", net.JoinHostPort(spec.Host, fmt.Sprint(spec.Port)), &ssh.ClientConfig{
-		User:            spec.User,
-		Auth:            auth,
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
-		Timeout:         15 * time.Second,
-	})
+	client, err := dial(spec)
 	if err != nil {
 		return "", err
 	}
