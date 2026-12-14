@@ -202,6 +202,11 @@ export type Messages = {
     dayOfMonth: string
     retentionWindow: string
     restoreLogicalOnly: string
+    physicalDataDir: string
+    physicalRestorePort: string
+    physicalRestoreHint: string
+    restoreSSH: string
+    instanceWide: string
     restoreSsl: string
     runsEmpty: string
     encryptedTag: string

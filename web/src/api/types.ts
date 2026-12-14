@@ -160,6 +160,8 @@ export type BackupRun = {
   objects?: RunObject[]
   runManifestKey?: string
   physicalKind?: string
+  /** logical | physical; the codec already differs, this states the mode. */
+  method?: string
   startLsn?: string
   stopLsn?: string
   timelineId?: number
