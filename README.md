@@ -86,15 +86,21 @@ This install uses the database client tools already on the machine. Backups and 
 ### Run a container
 
 ```bash
+export DMSX_SETUP_TOKEN=$(openssl rand -hex 24)
 docker run -d --name dmsx \
   --restart unless-stopped \
   -p 127.0.0.1:8080:8080 \
   -e DMSX_ADDR=0.0.0.0:8080 \
+  -e DMSX_SETUP_TOKEN="$DMSX_SETUP_TOKEN" \
   -v dmsx-data:/var/lib/dmsx \
   ghcr.io/wwek/dmsx:latest
+curl -fsS -X POST http://127.0.0.1:8080/api/setup \
+  -H "Content-Type: application/json" \
+  -H "X-DMSX-Setup-Token: $DMSX_SETUP_TOKEN" \
+  -d '{"password":"choose-a-password"}'
 ```
 
-The image includes the usual database client tools. The page is published only on localhost port 8080. Settings and job records stay in the `dmsx-data` volume.
+The image includes the usual database client tools. The page is published only on localhost port 8080. Settings and job records stay in the `dmsx-data` volume. A container's published port reaches dmsx from the Docker bridge, not loopback, so the first-run password uses the one-time `DMSX_SETUP_TOKEN` sent as `X-DMSX-Setup-Token`; it stops working once a password exists.
 
 ## Technical inventory
 

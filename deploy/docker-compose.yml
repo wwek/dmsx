@@ -11,6 +11,7 @@ services:
     environment:
       DMSX_ADDR: 0.0.0.0:8080
       DMSX_DATA: /var/lib/dmsx
+      DMSX_SETUP_TOKEN: ${DMSX_SETUP_TOKEN:-}
     volumes:
       - dmsx-data:/var/lib/dmsx
     healthcheck:

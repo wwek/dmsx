@@ -21,7 +21,8 @@ jobs:
       - name: start the container and check health
         run: |
           set -euo pipefail
-          docker run -d --name dmsx-ci -p 127.0.0.1:18081:8080 dmsx:ci
+          docker run -d --name dmsx-ci -p 127.0.0.1:18081:8080 \
+            -e DMSX_SETUP_TOKEN=ci-setup-token dmsx:ci
           trap 'docker rm -f dmsx-ci >/dev/null 2>&1 || true' EXIT
           for attempt in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:18081/api/health >/dev/null 2>&1; then
@@ -30,6 +31,11 @@ jobs:
             sleep 1
           done
           curl -fsS http://127.0.0.1:18081/api/health
+          curl -fsS -X POST http://127.0.0.1:18081/api/setup \
+            -H 'Content-Type: application/json' \
+            -H 'X-DMSX-Setup-Token: ci-setup-token' \
+            -d '{"password":"ci-first-password"}'
+          curl -fsS http://127.0.0.1:18081/api/session | grep -q '"configured":true'
           docker exec dmsx-ci dmsx healthcheck
           docker exec dmsx-ci sh -c 'command -v mysqldump pg_dump mongodump mongorestore mongosh restic gh-ost'
       - name: save the image and record its digest

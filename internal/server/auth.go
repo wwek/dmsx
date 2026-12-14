@@ -3,10 +3,12 @@ package server
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"errors"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -113,8 +115,13 @@ func registerSession(r gin.IRoutes, application *app.App, store *sessions) {
 		c.JSON(http.StatusOK, gin.H{"configured": configured, "authenticated": authenticated, "version": version.Version})
 	})
 	r.POST("/api/setup", func(c *gin.Context) {
-		if !localRequest(c.Request) {
-			c.JSON(http.StatusForbidden, gin.H{"error": "首次初始化只允许在本机进行"})
+		configured, err := application.OperatorConfigured(c.Request.Context())
+		if err != nil {
+			writeError(c, err)
+			return
+		}
+		if !setupAllowed(c.Request, configured) {
+			c.JSON(http.StatusForbidden, gin.H{"error": "首次初始化只允许在本机进行，或使用容器设置的一次性初始化令牌"})
 			return
 		}
 		var body struct {
@@ -222,6 +229,30 @@ func localRequest(r *http.Request) bool {
 		return false
 	}
 	return true
+}
+
+// A published container port reaches the process from the Docker bridge, not
+// loopback, so a container's first-run setup would otherwise be refused. A
+// one-time token in DMSX_SETUP_TOKEN, sent as X-DMSX-Setup-Token, authorizes
+// that first setup and only while no operator password is set yet.
+const (
+	setupTokenEnv    = "DMSX_SETUP_TOKEN"
+	setupTokenHeader = "X-DMSX-Setup-Token"
+)
+
+func setupAllowed(r *http.Request, configured bool) bool {
+	if localRequest(r) {
+		return true
+	}
+	if configured {
+		return false
+	}
+	expected := strings.TrimSpace(os.Getenv(setupTokenEnv))
+	presented := strings.TrimSpace(r.Header.Get(setupTokenHeader))
+	if expected == "" || presented == "" {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(presented), []byte(expected)) == 1
 }
 
 func isLoopback(address string) bool {

@@ -20,6 +20,7 @@ func postFrom(t *testing.T, handler http.Handler, path, body, remote string) *ht
 }
 
 func TestSetupIsRefusedFromOutsideLoopback(t *testing.T) {
+	t.Setenv(setupTokenEnv, "")
 	application, err := app.Open(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -48,6 +49,45 @@ func TestSetupIsRefusedFromOutsideLoopback(t *testing.T) {
 	local := postFrom(t, handler, "/api/setup", `{"password":"first-password"}`, "127.0.0.1:40000")
 	if local.Code != http.StatusOK {
 		t.Fatalf("local setup %d %s", local.Code, local.Body)
+	}
+}
+
+func TestSetupAcceptsContainerBootstrapTokenOnlyOnce(t *testing.T) {
+	const token = "container-bootstrap-token"
+	t.Setenv(setupTokenEnv, token)
+	application, err := app.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { application.Close() })
+	handler := New(application)
+
+	post := func(body, presented string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodPost, "/api/setup", strings.NewReader(body))
+		request.RemoteAddr = "172.17.0.1:40000"
+		if presented != "" {
+			request.Header.Set(setupTokenHeader, presented)
+		}
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, request)
+		return response
+	}
+	if rec := post(`{"password":"first-password"}`, ""); rec.Code != http.StatusForbidden {
+		t.Fatalf("setup without token %d %s", rec.Code, rec.Body)
+	}
+	if rec := post(`{"password":"first-password"}`, "wrong-token"); rec.Code != http.StatusForbidden {
+		t.Fatalf("setup with a wrong token %d %s", rec.Code, rec.Body)
+	}
+	if rec := post(`{"password":"first-password"}`, token); rec.Code != http.StatusOK {
+		t.Fatalf("setup with the bootstrap token %d %s", rec.Code, rec.Body)
+	}
+	if rec := post(`{"password":"second-password"}`, token); rec.Code == http.StatusOK {
+		t.Fatalf("the bootstrap token set the password twice: %d %s", rec.Code, rec.Body)
+	}
+	status := httptest.NewRecorder()
+	handler.ServeHTTP(status, httptest.NewRequest(http.MethodGet, "/api/session", nil))
+	if !strings.Contains(status.Body.String(), `"configured":true`) {
+		t.Fatalf("setup with the token did not configure the operator: %s", status.Body)
 	}
 }
 

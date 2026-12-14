@@ -86,15 +86,21 @@ MySQL 还有第二种方式。**物理备份**在数据库所在主机上跑 Per
 ### 用容器
 
 ```bash
+export DMSX_SETUP_TOKEN=$(openssl rand -hex 24)
 docker run -d --name dmsx \
   --restart unless-stopped \
   -p 127.0.0.1:8080:8080 \
   -e DMSX_ADDR=0.0.0.0:8080 \
+  -e DMSX_SETUP_TOKEN="$DMSX_SETUP_TOKEN" \
   -v dmsx-data:/var/lib/dmsx \
   ghcr.io/wwek/dmsx:latest
+curl -fsS -X POST http://127.0.0.1:8080/api/setup \
+  -H "Content-Type: application/json" \
+  -H "X-DMSX-Setup-Token: $DMSX_SETUP_TOKEN" \
+  -d '{"password":"choose-a-password"}'
 ```
 
-镜像里带好常用数据库客户端。页面只映射到本机 8080。配置和任务记录保存在卷 `dmsx-data` 里。
+镜像里带好常用数据库客户端。页面只映射到本机 8080。配置和任务记录保存在卷 `dmsx-data` 里。容器端口映射后，请求在容器里来自 Docker 网桥而不是 loopback，所以首次设置口令要带上 `DMSX_SETUP_TOKEN` 环境变量并通过 `X-DMSX-Setup-Token` 发送；口令设置好以后这个令牌就失效。
 
 ## 技术清单
 

@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+
+	"dmsx/internal/scratch"
 )
 
 func dumpMongo(ctx context.Context, src Source, output io.Writer) (Format, error) {
@@ -89,30 +91,33 @@ func mongoURI(src Source, authOnly bool) string {
 
 // mongoConfig is a mode 0600 YAML file holding the connection URI. Like the
 // MySQL client file it keeps the password out of the process arguments.
-type mongoConfig struct{ dir string }
+type mongoConfig struct {
+	dir     string
+	cleanup func()
+}
 
 func writeMongoConfig(src Source, authOnly bool) (*mongoConfig, error) {
-	dir, err := os.MkdirTemp("", "dmsx-mongo-*")
+	dir, cleanup, err := scratch.Dir("mongo")
 	if err != nil {
-		return nil, err
-	}
-	if err := os.Chmod(dir, 0o700); err != nil {
-		os.RemoveAll(dir)
 		return nil, err
 	}
 	uri := strings.ReplaceAll(mongoURI(src, authOnly), `\`, `\\`)
 	uri = strings.ReplaceAll(uri, `"`, `\"`)
 	body := "uri: \"" + uri + "\"\n"
 	if err := os.WriteFile(filepath.Join(dir, "connection.yml"), []byte(body), 0o600); err != nil {
-		os.RemoveAll(dir)
+		cleanup()
 		return nil, err
 	}
-	return &mongoConfig{dir: dir}, nil
+	return &mongoConfig{dir: dir, cleanup: cleanup}, nil
 }
 
 func (c *mongoConfig) arg() string { return "--config=" + filepath.Join(c.dir, "connection.yml") }
 
-func (c *mongoConfig) remove() { os.RemoveAll(c.dir) }
+func (c *mongoConfig) remove() {
+	if c.cleanup != nil {
+		c.cleanup()
+	}
+}
 
 func PingMongo(ctx context.Context, src Source) error {
 	cfg, err := writeMongoConfig(src, false)

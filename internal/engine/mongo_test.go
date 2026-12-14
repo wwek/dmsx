@@ -9,9 +9,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"dmsx/internal/scratch"
 )
 
 func TestMongoConfigKeepsThePasswordPrivate(t *testing.T) {
+	scratch.Use(t.TempDir())
 	src := Source{
 		Engine: MongoDB, Host: "mongo.example", Port: 27017, User: "root",
 		Password: "secret-pass", Database: "shop",
